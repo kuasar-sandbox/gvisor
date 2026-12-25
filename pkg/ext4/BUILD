@@ -51,6 +51,7 @@ go_test(
     size = "small",
     srcs = [
         "bench_test.go",
+        "close_after_save_test.go",
         "device_test.go",
         "ext4_test.go",
         "format_test.go",

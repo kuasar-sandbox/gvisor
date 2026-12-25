@@ -779,7 +779,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		}
 		upperOpts.GetFilesystemOptions = vfs.GetFilesystemOptions{
 			InternalMount: true,
-			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", filestoreFD.Release()),
+			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=fsync,page_cache_pages=2048", filestoreFD.Release()),
 			InternalData: ext4.FilesystemOpts{
 				UniqueID: ext4UpperResourceID(c.containerName, dst),
 			},
@@ -833,6 +833,21 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 	// from the lower layer, since in the overlay the otherwise-empty upper
 	// layer file will take precedence.
 	upperRootVD := vfs.MakeVirtualDentry(upper, upper.Root())
+	if mountConf.IsExt4Overlay() {
+		// Use the directory that Linux OverlayFS uses in a Kuasar upper.
+		// Do not follow a final symlink, create entries, or expose workdir.
+		inner, err := c.l.k.VFS().GetDentryAt(ctx, creds, &vfs.PathOperation{
+			Root: upperRootVD, Start: upperRootVD, Path: fspath.Parse("upperdir"),
+		}, &vfs.GetDentryOptions{CheckSearchable: true})
+		if err != nil {
+			return nil, nil, fmt.Errorf("ext4 upperdir: %w", err)
+		}
+		cu.Add(func() { inner.DecRef(ctx) })
+		overlayOpts.GetFilesystemOptions.InternalData = overlay.FilesystemOptions{
+			UpperRoot: inner, LowerRoots: []vfs.VirtualDentry{lowerRootVD},
+		}
+		return &overlayOpts, cu.Release(), nil
+	}
 	if rootType == linux.S_IFREG {
 		lowerFD, err := c.l.k.VFS().OpenAt(ctx, creds, &vfs.PathOperation{
 			Root:  lowerRootVD,

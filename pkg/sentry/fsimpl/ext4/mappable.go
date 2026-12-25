@@ -119,6 +119,10 @@ func (fs *filesystem) evictPageCacheIfNeeded(ctx context.Context, activeIno *ino
 	if fs.cachedPages.Load() <= fs.maxCachedPages {
 		return
 	}
+	before := fs.cachedPages.Load()
+	defer func() {
+		ctx.Infof("KS_EXT4 reclaim pages-before=%d pages-after=%d budget=%d", before, fs.cachedPages.Load(), fs.maxCachedPages)
+	}()
 	target := fs.maxCachedPages / 2
 
 	fs.mu.Lock()
@@ -441,13 +445,17 @@ func (i *inode) MayUseHugepages() bool {
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (i *inode) InvalidateUnsavable(ctx context.Context) error {
-	if err := i.syncDirtyPages(ctx); err != nil {
-		return err
-	}
+	// Checkpoint has stopped the tasks. Revoke the writable translations
+	// before allowing writeback to clean pages that Translate kept dirty.
+	// Do not discard dirty ranges: SyncDirtyAll must persist their contents.
+	// A write after resume or restore faults and calls KeepDirty again.
 	i.mapsMu.Lock()
 	i.mappings.InvalidateAll(memmap.InvalidateOpts{})
+	i.dataMu.Lock()
+	i.dirty.AllowClean(memmap.MappableRange{End: math.MaxUint64})
+	i.dataMu.Unlock()
 	i.mapsMu.Unlock()
-	return nil
+	return i.syncDirtyPages(ctx)
 }
 
 type pageRangeDropper struct {

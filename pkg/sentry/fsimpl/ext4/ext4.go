@@ -406,7 +406,11 @@ func (fs *filesystem) Release(ctx context.Context) {
 	}
 
 	if fs.image != nil {
-		_ = fs.image.Close()
+		if fs.savedFrozen.Load() {
+			_ = fs.image.CloseAfterSave()
+		} else {
+			_ = fs.image.Close()
+		}
 	}
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 }

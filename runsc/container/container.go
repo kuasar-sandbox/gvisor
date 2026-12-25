@@ -1397,7 +1397,13 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 	overlaySize := ovlConf.RootOverlaySize()
 	mountType := sentryapi.Bind
 	if rootfsHint != nil {
-		overlayMedium = rootfsHint.Overlay
+		// A trusted runsc flag selects the existing, byte-only upper device.
+		// Never allow the OCI rootfs hint to supply an ext4 path.
+		if !overlayMedium.IsBackedByExt4() {
+			overlayMedium = rootfsHint.Overlay
+		} else if rootfsHint.Mount.Type != "erofs" || !overlayMedium.IsBackedByExt4File() {
+			return fmt.Errorf("kuasar ext4 requires an EROFS lower and a pre-openable upper file")
+		}
 		if !specutils.IsGoferMount(rootfsHint.Mount) {
 			mountType = rootfsHint.Mount.Type
 		}
@@ -1559,7 +1565,7 @@ func parseExt4ImageSize(sizeStr string) (uint64, error) {
 }
 
 func (c *Container) openOrFormatExt4Image(imgPath, sizeStr string) (*os.File, error) {
-	fd, err := unix.Open(imgPath, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	fd, err := unix.Open(imgPath, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("opening ext4 overlay image %q: %w", imgPath, err)
 	}
@@ -1624,26 +1630,13 @@ func finalizeExt4ImageFD(fd int, imgPath, sizeStr string, enforcePrivateMode boo
 			return nil, fmt.Errorf("ext4 overlay image %q has overly permissive mode %#o (want 0600)", imgPath, st.Mode&07777)
 		}
 	}
-	f := os.NewFile(uintptr(fd), imgPath)
-	if st.Size == 0 {
-		sizeBytes, err := parseExt4ImageSize(sizeStr)
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		if err := ext4.FormatFile(f, ext4.FormatOptions{
-			SizeBytes: sizeBytes,
-			Label:     "gvisor-upper",
-		}); err != nil {
-			_ = f.Truncate(0)
-			f.Close()
-			return nil, fmt.Errorf("formatting ext4 overlay image %q: %w", imgPath, err)
-		}
-		log.Infof("Formatted new sparse ext4 overlay image %q (%d bytes)", imgPath, sizeBytes)
-	} else {
-		log.Infof("Reusing existing ext4 overlay image %q (%d bytes)", imgPath, st.Size)
+	// The host may only validate the capabilities of a byte stream. Formatting
+	// and interpreting any guest filesystem in this process is forbidden.
+	if st.Size <= 0 || st.Size%4096 != 0 {
+		unix.Close(fd)
+		return nil, fmt.Errorf("invalid upper byte length %d", st.Size)
 	}
-	return f, nil
+	return os.NewFile(uintptr(fd), imgPath), nil
 }
 
 func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc string, mountHints *sentryapi.PodMountHints) (*os.File, error) {
@@ -2038,8 +2031,17 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			}
 			ioFiles = append(ioFiles, f)
 		}
+		// A goferless EROFS root still needs its private ext4 byte device.
+		var stores []*os.File
+		if c.GoferMountConfs[0].IsExt4Overlay() {
+			upper, err := c.createGoferFilestore("", conf.GetOverlay2(), c.GoferMountConfs[0], c.Spec.Root.Path, mountHints)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			stores = append(stores, upper)
+		}
 		cu.Release()
-		return ioFiles, nil, nil, nil, nil
+		return ioFiles, stores, nil, nil, nil
 	}
 
 	// Ensure we don't leak FDs to the gofer process.

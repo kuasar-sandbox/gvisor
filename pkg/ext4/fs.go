@@ -481,6 +481,17 @@ func (img *Image) Sync() error {
 // Close commits and checkpoints the JBD2 journal, marks the filesystem clean,
 // syncs, and closes the underlying device.
 func (img *Image) Close() error {
+	return img.close(false)
+}
+
+// CloseAfterSave stops the commit worker and closes the device without
+// modifying the saved filesystem. The caller must have completed Sync and
+// quiesced all writers before handing the disk to the checkpoint owner.
+func (img *Image) CloseAfterSave() error {
+	return img.close(true)
+}
+
+func (img *Image) close(saved bool) error {
 	img.mu.Lock()
 	stop := img.stopTicker
 	done := img.tickerDone
@@ -500,7 +511,7 @@ func (img *Image) Close() error {
 	}
 	img.closed = true
 	firstErr := img.commitErr
-	if !img.readOnly && firstErr == nil {
+	if !saved && !img.readOnly && firstErr == nil {
 		firstErr = img.closeCleanLocked()
 	}
 	if err := img.dev.Close(); err != nil && firstErr == nil {

@@ -63,6 +63,7 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	if len(fs.iopts.UniqueID.Path) == 0 {
 		return fmt.Errorf("ext4.filesystem with no UniqueID cannot be saved")
 	}
+	ctx.Infof("KS_EXT4 before-save cache-pages=%d dirty-bytes=%d", fs.cachedPages.Load(), fs.dirtyBytes.Load())
 	if err := fs.DrainDentryCache(ctx); err != nil {
 		return err
 	}
@@ -96,6 +97,7 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	// Freeze on-disk mutations (such as FreeInode on open-unlinked inodes)
 	// during post-checkpoint exit teardown; cleared by BeforeResume when
 	// resuming the checkpointed sandbox.
+	ctx.Infof("KS_EXT4 after-save cache-pages=%d dirty-bytes=%d", fs.cachedPages.Load(), fs.dirtyBytes.Load())
 	fs.savedFrozen.Store(true)
 	return nil
 }
