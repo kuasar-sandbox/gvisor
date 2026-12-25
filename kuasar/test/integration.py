@@ -85,6 +85,11 @@ def attach(handles,error=None):
 
 
 def check_task(phase):
+    start=time.time_ns()
+    realtime,vdso=map(int,run("exec",alias,binary,"time").stdout.split())
+    end=time.time_ns()
+    print("realtime",start,realtime,vdso,end,"window_ns",end-start)
+    assert start <= realtime <= end and start <= vdso <= end
     task=run("exec",alias,binary,"check").stdout
     print(phase,alias,"environment and PID 1 fd numbers",task)
     assert re.fullmatch(b"KSTAG=[0-9a-f]{32}\x00 0 1 2",task)

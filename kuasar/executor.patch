@@ -632,3 +632,58 @@ index 54755d3..a3f15db 100644
  // Mount mounts a filesystem in a container.
  func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
  	var files []*os.File
+diff --git a/pkg/sentry/socket/unix/transport/connectioned.go b/pkg/sentry/socket/unix/transport/connectioned.go
+index 0baeca5..a2a8cdb 100644
+--- a/pkg/sentry/socket/unix/transport/connectioned.go
++++ b/pkg/sentry/socket/unix/transport/connectioned.go
+@@ -297,16 +297,6 @@ func (e *connectionedEndpoint) Close(ctx context.Context) {
+ 	}
+ }
+ 
+-func (e *connectionedEndpoint) swapPeerCredsLocked(ctx context.Context, cend ConnectingEndpoint, ne *connectionedEndpoint) *syserr.Error {
+-	ce, ok := cend.(*connectionedEndpoint)
+-	if !ok {
+-		return syserr.ErrInvalidEndpointState
+-	}
+-	// Swap peer credentials between the two endpoints.
+-	ne.peerCreds, ce.peerCreds = ce.peerCreds, ne.peerCreds
+-	return nil
+-}
+-
+ // BidirectionalConnect implements BoundEndpoint.BidirectionalConnect.
+ func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce ConnectingEndpoint, returnConnect func(Receiver, Sender)) *syserr.Error {
+ 	if ce.Type() != e.stype {
+@@ -314,7 +304,8 @@ func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce Conn
+ 	}
+ 
+ 	// Check if ce is e to avoid a deadlock.
+-	if ce, ok := ce.(*connectionedEndpoint); ok && ce == e {
++	client, ok := ce.(*connectionedEndpoint)
++	if !ok || client == e {
+ 		return syserr.ErrInvalidEndpointState
+ 	}
+ 
+@@ -360,7 +351,10 @@ func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce Conn
+ 	ne.ops.SetSendBufferSize(defaultBufferSize, false /* notify */)
+ 	ne.ops.SetReceiveBufferSize(defaultBufferSize, false /* notify */)
+ 	ne.SocketOptions().SetPassCred(e.SocketOptions().GetPassCred())
+-	ne.peerCreds = e.peerCreds
++	// Publish the connecting task's credentials before accept can expose
++	// this endpoint. This applies equally to SOCK_STREAM and SOCK_SEQPACKET.
++	// The client receives the listener's credentials only on success.
++	ne.peerCreds = client.peerCreds
+ 
+ 	readQueue := &queue{readerWaiters: ce.WaiterQueue(), writerWaiters: ne.WaitQueue, limit: defaultBufferSize}
+ 	readQueue.InitRefs()
+@@ -387,10 +381,8 @@ func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce Conn
+ 			writeQueue: writeQueue,
+ 		}
+ 		readQueue.IncRef()
++		client.peerCreds = e.peerCreds
+ 		if e.stype == linux.SOCK_STREAM {
+-			if err := e.swapPeerCredsLocked(ctx, ce, ne); err != nil {
+-				return err
+-			}
+ 			returnConnect(&streamQueueReceiver{queueReceiver: queueReceiver{readQueue: readQueue}}, peer)
+ 		} else {
+ 			returnConnect(&queueReceiver{readQueue: readQueue}, peer)
