@@ -1,0 +1,634 @@
+diff --git a/pkg/sentry/socket/unix/unix.go b/pkg/sentry/socket/unix/unix.go
+index ecdb8b4..acc62a2 100644
+--- a/pkg/sentry/socket/unix/unix.go
++++ b/pkg/sentry/socket/unix/unix.go
+@@ -19,6 +19,7 @@ package unix
+ import (
+ 	"bytes"
+ 	"fmt"
++	"strings"
+ 
+ 	"golang.org/x/sys/unix"
+ 	"gvisor.dev/gvisor/pkg/abi/linux"
+@@ -75,6 +76,14 @@ type Socket struct {
+ 
+ var _ = socket.Socket(&Socket{})
+ 
++// The init relay and the outer runtime share the initial PID namespace.
++// Workloads start in a child PID namespace, even if they run as UID 0.
++// Check at both registration and lookup (connect and sendto), so the
++// address need not remain secret and a restarted relay cannot be spoofed.
++func kuasarReserved(t *kernel.Task, path string) bool {
++	return strings.HasPrefix(path, "\x00kuasar-") && t.PIDNamespace() != t.Kernel().RootPIDNamespace()
++}
++
+ func isAbstract(path string) bool {
+ 	return len(path) == 0 || path[0] == 0
+ }
+@@ -247,6 +256,9 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
+ 
+ 	// If path is empty, the socket is autobound to an abstract address.
+ 	if isAbstract(p) {
++		if kuasarReserved(t, p) {
++			return syserr.ErrPermissionDenied
++		}
+ 		// Abstract socket. See net/unix/af_unix.c:unix_bind_abstract().
+ 		asn := s.namespace.AbstractSockets()
+ 		p, err := asn.Bind(t, p, bep, s)
+@@ -602,6 +614,9 @@ func (s *Socket) extractEndpoint(t *kernel.Task, sockaddr []byte) (transport.Bou
+ 
+ 	// Is it abstract?
+ 	if isAbstract(path) {
++		if kuasarReserved(t, path) {
++			return nil, syserr.ErrPermissionDenied
++		}
+ 		ep := s.namespace.AbstractSockets().BoundEndpoint(path[1:])
+ 		if ep == nil {
+ 			// No socket found.
+diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
+index a944031..91b0831 100644
+--- a/runsc/boot/controller.go
++++ b/runsc/boot/controller.go
+@@ -32,9 +32,11 @@ import (
+ 	"gvisor.dev/gvisor/pkg/fd"
+ 	"gvisor.dev/gvisor/pkg/fspath"
+ 	"gvisor.dev/gvisor/pkg/log"
++	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+ 	"gvisor.dev/gvisor/pkg/sentry/control"
+ 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+ 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
++	"gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+ 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+ 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+@@ -478,6 +480,37 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
+ 		}
+ 	}
+ 
++	// Kuasar images are a private tail of the restore payload, never pass-fd
++	// entries. Accept a single local checkpoint with a matching layout.
++	saved, marked := cm.restorer.metadata[kuasarRootKey]
++	enabled := cm.l.root.spec.Annotations[sentryapi.KuasarRootAnnotation] == "v1"
++	if marked != o.HaveKuasarRoot || marked != enabled {
++		return fmt.Errorf("Kuasar restore requires matching metadata, v1 annotation and both image handles")
++	}
++	if marked {
++		if len(o.Files) != 2 || o.UseCheckpointGofer || o.SplitFSRestore || !o.HavePagesFile ||
++			cm.l.noRootContainer.enabled || len(cm.l.root.passFDs) != 0 ||
++			cm.restorer.metadata[ContainerCountKey] != "1" || !cm.l.root.spec.Root.Readonly ||
++			cm.l.root.spec.Annotations[sentryapi.RootfsPrefix+"type"] != erofs.Name {
++			return fmt.Errorf("unsupported Kuasar root topology")
++		}
++		pair, err := fd.NewFromFiles(o.Files)
++		if err != nil {
++			return err
++		}
++		defer pair[0].Close()
++		defer pair[1].Close()
++		layout, err := kuasarLayout(pair[0].FD(), pair[1].FD())
++		if err != nil {
++			return err
++		}
++		if saved != layout {
++			return fmt.Errorf("Kuasar root layout mismatch: checkpoint %q, supplied %q", saved, layout)
++		}
++		cm.restorer.kuasarImages = pair
++		cm.l.kuasarRoot.Store(&layout)
++	}
++
+ 	// Pause the kernel while we build a new one.
+ 	cm.l.k.Pause()
+ 
+@@ -956,6 +989,50 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error
+ 
+ 	var opts vfs.MountOptions
+ 	switch fstype {
++	case "kuasar-root":
++		if cm.l.root.spec.Annotations[sentryapi.KuasarRootAnnotation] != "v1" || !cm.l.root.spec.Root.Readonly || cm.l.root.spec.Annotations[sentryapi.RootfsPrefix+"type"] != erofs.Name {
++			return fmt.Errorf("Kuasar root requires a read-only EROFS Runtime Bundle and the v1 annotation")
++		}
++		if cm.l.kuasarRoot.Load() != nil || cm.l.root.cid != args.ContainerID || args.Destination != "/sysroot" || args.Source != "" || len(args.FilePayload.Files) != 2 || cm.l.state != started {
++			return fmt.Errorf("Kuasar: require a fresh root container, /sysroot and exactly two image FDs")
++		}
++		if !cm.kuasar.enter() {
++			return fmt.Errorf("Kuasar capture in progress")
++		}
++		defer cm.kuasar.leave()
++		pair, err := fd.NewFromFiles(args.FilePayload.Files)
++		if err != nil {
++			return err
++		}
++		defer pair[0].Close()
++		defer pair[1].Close()
++		layout, err := kuasarLayout(pair[0].FD(), pair[1].FD())
++		if err != nil {
++			return err
++		}
++		ctx := t.Kernel().SupervisorContext()
++		root := t.FSContext().RootDirectory()
++		if !root.Ok() {
++			return fmt.Errorf("init exited")
++		}
++		defer root.DecRef(ctx)
++		mntr := cm.l.newContainerMounter(&cm.l.root)
++		lower := &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{
++			InternalMount: true, Data: fmt.Sprintf("ifd=%d", pair[0].Release()),
++			InternalData: erofs.InternalFilesystemOptions{UniqueID: checkpoint.ResourceID{ContainerName: cm.l.root.containerName, Path: dest}},
++		}}
++		opts, free, err := mntr.configureOverlay(ctx, cm.l.root.conf, t.Credentials(), lower, erofs.Name, pair[1], specutils.GoferMountConf{Lower: specutils.Erofs, Upper: specutils.Ext4Overlay}, dest, nil)
++		if err != nil {
++			return fmt.Errorf("prepare delayed root: %w", err)
++		}
++		defer free()
++		target := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(dest)}
++		if _, err := t.Kernel().VFS().MountAt(ctx, t.Credentials(), "", &target, overlay.Name, opts); err != nil {
++			return fmt.Errorf("attach delayed root: %w", err)
++		}
++		cm.l.kuasarRoot.Store(&layout)
++		log.Infof("Attached Kuasar application root")
++		return nil
+ 	case erofs.Name:
+ 		if len(args.FilePayload.Files) != 1 {
+ 			return fmt.Errorf("exactly one image file must be provided")
+diff --git a/runsc/boot/kuasar_layout.go b/runsc/boot/kuasar_layout.go
+new file mode 100644
+index 0000000..c79b0db
+--- /dev/null
++++ b/runsc/boot/kuasar_layout.go
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package boot
++
++import (
++	"fmt"
++	"golang.org/x/sys/unix"
++)
++
++// kuasarLayout validates the capabilities and records both logical lengths.
++// The supervisor authorizes the disk generation. Never read filesystem bytes
++// to infer geometry or use host inode numbers as durable identities.
++func kuasarLayout(lower, upper int) (string, error) {
++	if lower < 0 || upper < 0 {
++		return "", fmt.Errorf("Kuasar root requires both image handles")
++	}
++	var ls, us unix.Stat_t
++	for i, v := range []struct {
++		raw, mode int
++		st        *unix.Stat_t
++	}{{lower, unix.O_RDONLY, &ls}, {upper, unix.O_RDWR, &us}} {
++		flags, err := unix.FcntlInt(uintptr(v.raw), unix.F_GETFL, 0)
++		if err != nil {
++			return "", err
++		}
++		if flags&unix.O_ACCMODE != v.mode || flags&(unix.O_APPEND|unix.O_PATH) != 0 {
++			return "", fmt.Errorf("Kuasar image %d: incompatible access", i)
++		}
++		if err := unix.Fstat(v.raw, v.st); err != nil {
++			return "", err
++		}
++		if v.st.Mode&unix.S_IFMT != unix.S_IFREG || v.st.Size <= 0 {
++			return "", fmt.Errorf("Kuasar image %d: require a nonempty regular byte source", i)
++		}
++	}
++	if ls.Dev == us.Dev && ls.Ino == us.Ino {
++		return "", fmt.Errorf("Kuasar images must be distinct")
++	}
++	return fmt.Sprintf("erofs:%d,ext4:%d", ls.Size, us.Size), nil
++}
+diff --git a/runsc/boot/kuasar_layout_test.go b/runsc/boot/kuasar_layout_test.go
+new file mode 100644
+index 0000000..7c38b94
+--- /dev/null
++++ b/runsc/boot/kuasar_layout_test.go
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package boot
++
++import (
++	"os"
++	"testing"
++)
++
++func TestKuasarLayout(t *testing.T) {
++	dir := t.TempDir()
++	makeFile := func(name string, size int64) *os.File {
++		f, err := os.Create(dir + "/" + name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { f.Close() })
++		if err := f.Truncate(size); err != nil {
++			t.Fatal(err)
++		}
++		return f
++	}
++	alias := makeFile("lower", 4096)
++	lo, err := os.Open(alias.Name())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer lo.Close()
++	up := makeFile("upper", 8192)
++	empty := makeFile("empty", 0)
++	appendOnly, err := os.OpenFile(up.Name(), os.O_RDWR|os.O_APPEND, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer appendOnly.Close()
++	layout := func(a, b *os.File) (string, error) { return kuasarLayout(int(a.Fd()), int(b.Fd())) }
++	if got, err := layout(lo, up); got != "erofs:4096,ext4:8192" || err != nil {
++		t.Fatal(got, err)
++	}
++	for _, p := range [][2]*os.File{{up, lo}, {lo, alias}, {lo, empty}, {lo, appendOnly}, {lo, lo}} {
++		if _, err := layout(p[0], p[1]); err == nil {
++			t.Fatalf("accepted invalid %v, %v", p[0], p[1])
++		}
++	}
++}
+diff --git a/runsc/boot/kuasar_rpc.go b/runsc/boot/kuasar_rpc.go
+index 1bb2866..78dab3b 100644
+--- a/runsc/boot/kuasar_rpc.go
++++ b/runsc/boot/kuasar_rpc.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"gvisor.dev/gvisor/pkg/sentry/control"
+ 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
++	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+ )
+ 
+ // KuasarPrepareOpts is limited to the local, three-file retained-MF protocol.
+@@ -29,6 +30,9 @@ func (cm *containerManager) KuasarPrepare(o *KuasarPrepareOpts, phase *string) e
+ 	if !o.HavePagesFile || !o.Resume || o.UseCheckpointGofer || len(o.SplitFSCheckpointPaths) != 0 || o.ExecOpts.Argv != "" || o.CudaCheckpointPath != "" || o.AppMFExcludeCommittedZeroPages {
+ 		return errors.New("unsupported Kuasar save options")
+ 	}
++	if cm.l.root.spec.Annotations[sentryapi.KuasarRootAnnotation] == "v1" && cm.l.kuasarRoot.Load() == nil {
++		return errors.New("attach the Kuasar root before capture")
++	}
+ 	if err := cm.kuasar.begin(o.Epoch); err != nil {
+ 		return err
+ 	}
+diff --git a/runsc/boot/loader.go b/runsc/boot/loader.go
+index 87f602b..0d6aa38 100644
+--- a/runsc/boot/loader.go
++++ b/runsc/boot/loader.go
+@@ -25,6 +25,7 @@ import (
+ 	runtimedebug "runtime/debug"
+ 	"strconv"
+ 	"strings"
++	"sync/atomic"
+ 	gtime "time"
+ 
+ 	"github.com/moby/sys/capability"
+@@ -212,6 +213,9 @@ type Loader struct {
+ 	// root contains information about the root container in the sandbox.
+ 	root containerInfo
+ 
++	// kuasarRoot records the delayed attachment across capture and restore.
++	kuasarRoot atomic.Pointer[string]
++
+ 	watchdog *watchdog.Watchdog
+ 
+ 	// stopSignalForwarding disables forwarding of signals to the sandboxed
+diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
+index 44f01b2..bb421ac 100644
+--- a/runsc/boot/restore.go
++++ b/runsc/boot/restore.go
+@@ -230,6 +230,9 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec, containerName st
+ // all containers and triggers the full sandbox restore after the last
+ // container is restored.
+ type restorer struct {
++	// kuasarImages is borrowed for the single-container restore RPC.
++	kuasarImages []*fd.FD
++
+ 	mu sync.Mutex
+ 
+ 	// totalContainers is the number of containers expected to be restored in
+@@ -375,6 +378,8 @@ func (r *restoreMounts) String() string {
+ 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
+ }
+ 
++const kuasarRootKey = "kuasar_root_v1"
++
+ func (r *restorer) restore(l *Loader) error {
+ 	log.Infof("Starting to restore %d containers", len(r.containers))
+ 
+@@ -528,6 +533,19 @@ func (r *restorer) restore(l *Loader) error {
+ 		}
+ 	}
+ 
++	if len(r.kuasarImages) != 0 {
++		name := l.root.containerName
++		for i, key := range []checkpoint.ResourceID{
++			{ContainerName: name, Path: "/sysroot"},
++			ext4UpperResourceID(name, "/sysroot"),
++		} {
++			if _, dup := restoreMnts.fdmap[key]; dup {
++				return fmt.Errorf("duplicate Kuasar restore endpoint %v", key)
++			}
++			restoreMnts.fdmap[key] = r.kuasarImages[i].Release()
++		}
++	}
++
+ 	log.Debugf("Restore using mounts: %v", &restoreMnts)
+ 	ctx := l.k.SupervisorContext()
+ 	ctxValues := map[any]any{
+@@ -965,6 +983,10 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
+ 	if saveOpts.Metadata == nil {
+ 		saveOpts.Metadata = make(map[string]string)
+ 	}
++	delete(saveOpts.Metadata, kuasarRootKey)
++	if layout := l.kuasarRoot.Load(); layout != nil {
++		saveOpts.Metadata[kuasarRootKey] = *layout
++	}
+ 	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
+ 
+ 	// Save runsc version.
+diff --git a/runsc/boot/sentryapi/controller.go b/runsc/boot/sentryapi/controller.go
+index 6cffba0..297c397 100644
+--- a/runsc/boot/sentryapi/controller.go
++++ b/runsc/boot/sentryapi/controller.go
+@@ -122,6 +122,9 @@ type PortForwardOpts struct {
+ // ContMgrRestore restores a container from a statefile.
+ const ContMgrRestore = "containerManager.Restore"
+ 
++// KuasarRootAnnotation opts the runtime bundle into deferred root binding.
++const KuasarRootAnnotation = "dev.kuasar.sandbox.root"
++
+ // RestoreOpts contains options related to restoring a container's file system.
+ type RestoreOpts struct {
+ 	// FilePayload contains, in order:
+@@ -130,6 +133,8 @@ type RestoreOpts struct {
+ 	// 3. optional checkpoint pages metadata file.
+ 	// 4. optional checkpoint pages file.
+ 	// 5. optional platform device file.
++	// 6. optional Kuasar EROFS lower and ext4 upper.
++	HaveKuasarRoot bool
+ 	urpc.FilePayload
+ 	HavePagesFile       bool
+ 	HaveDeviceFile      bool
+diff --git a/runsc/boot/vfs.go b/runsc/boot/vfs.go
+index 8c36a51..85525ed 100644
+--- a/runsc/boot/vfs.go
++++ b/runsc/boot/vfs.go
+@@ -1459,6 +1459,10 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
+ // Note that when there are submounts inside of '/tmp', directories for the
+ // mount points must be present, making '/tmp' not empty anymore.
+ func (c *containerMounter) mountTmp(ctx context.Context, spec *specs.Spec, conf *config.Config, creds *auth.Credentials, mns *vfs.MountNamespace) error {
++	// Only the trusted Kuasar bundle initializes its own /tmp.
++	if spec.Annotations[sentryapi.KuasarRootAnnotation] == "v1" && c.root.Readonly && c.goferMountConfs[0].ShouldUseErofs() {
++		return nil
++	}
+ 	for _, m := range c.mounts {
+ 		// m.Destination has been cleaned, so it's to use equality here.
+ 		if m.Destination == "/tmp" {
+diff --git a/runsc/cli/maincli/maincli.go b/runsc/cli/maincli/maincli.go
+index 1e78e29..5fd8f26 100644
+--- a/runsc/cli/maincli/maincli.go
++++ b/runsc/cli/maincli/maincli.go
+@@ -47,23 +47,24 @@ func Main() {
+ func commands() (map[util.SubCommand]string, []subcommands.Command) {
+ 	cmds := map[util.SubCommand]string{
+ 		// Register OCI user-facing runsc commands.
+-		new(cmd.Checkpoint): userGroup,
+-		new(cmd.Create):     userGroup,
+-		new(cmd.Delete):     userGroup,
+-		new(cmd.Events):     userGroup,
+-		new(cmd.Exec):       userGroup,
+-		new(cmd.Kill):       userGroup,
+-		new(cmd.List):       userGroup,
+-		new(cmd.PS):         userGroup,
+-		new(cmd.Pause):      userGroup,
+-		new(cmd.Restore):    userGroup,
+-		new(cmd.Resume):     userGroup,
+-		new(cmd.Run):        userGroup,
+-		new(cmd.Spec):       userGroup,
+-		new(cmd.Start):      userGroup,
+-		new(cmd.State):      userGroup,
+-		new(cmd.Update):     userGroup,
+-		new(cmd.Wait):       userGroup,
++		new(cmd.Checkpoint):  userGroup,
++		new(cmd.Create):      userGroup,
++		new(cmd.Delete):      userGroup,
++		new(cmd.Events):      userGroup,
++		new(cmd.Exec):        userGroup,
++		new(cmd.Kill):        userGroup,
++		new(cmd.List):        userGroup,
++		new(cmd.PS):          userGroup,
++		new(cmd.Pause):       userGroup,
++		new(cmd.KuasarMount): userGroup,
++		new(cmd.Restore):     userGroup,
++		new(cmd.Resume):      userGroup,
++		new(cmd.Run):         userGroup,
++		new(cmd.Spec):        userGroup,
++		new(cmd.Start):       userGroup,
++		new(cmd.State):       userGroup,
++		new(cmd.Update):      userGroup,
++		new(cmd.Wait):        userGroup,
+ 
+ 		// Non-OCI user-facing runsc commands.
+ 		new(cmd.Do):           userGroup,
+diff --git a/runsc/cmd/kuasar_mount.go b/runsc/cmd/kuasar_mount.go
+new file mode 100644
+index 0000000..36d0af4
+--- /dev/null
++++ b/runsc/cmd/kuasar_mount.go
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package cmd
++
++import (
++	"context"
++	"fmt"
++	"os"
++
++	"github.com/google/subcommands"
++	specs "github.com/opencontainers/runtime-spec/specs-go"
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/runsc/cmd/util"
++	"gvisor.dev/gvisor/runsc/config"
++	"gvisor.dev/gvisor/runsc/container"
++	"gvisor.dev/gvisor/runsc/flag"
++)
++
++// KuasarMount passes a private byte source pair to a running Runtime Bundle.
++type KuasarMount struct{ lower, upper int }
++
++func (*KuasarMount) Name() string     { return "kuasar-mount" }
++func (*KuasarMount) Synopsis() string { return "attach a Kuasar root inside the Sentry" }
++func (*KuasarMount) Usage() string    { return "kuasar-mount --lower-fd=N --upper-fd=M <container id>\n" }
++func (m *KuasarMount) SetFlags(f *flag.FlagSet) {
++	f.IntVar(&m.lower, "lower-fd", -1, "authorized read-only EROFS image FD")
++	f.IntVar(&m.upper, "upper-fd", -1, "authorized writable ext4 image FD")
++}
++func kuasarContainer(conf *config.Config, f *flag.FlagSet) (*container.Container, error) {
++	if f.NArg() != 1 {
++		return nil, fmt.Errorf("one Kuasar container id is required")
++	}
++	id := f.Arg(0)
++	return container.Load(conf.RootDir, container.FullID{SandboxID: id, ContainerID: id}, container.LoadOpts{Exact: true, ReadOnly: true})
++}
++func (*KuasarMount) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
++	c, err := kuasarContainer(conf, f)
++	if err != nil {
++		return "", nil, err
++	}
++	return c.ID, c.Spec, nil
++}
++func kuasarFiles(lower, upper int) ([]*os.File, error) {
++	if lower < 3 || upper < 3 || lower == upper {
++		return nil, fmt.Errorf("both image handles must be distinct non-stdio descriptors")
++	}
++	for _, n := range []int{lower, upper} {
++		if _, err := unix.FcntlInt(uintptr(n), unix.F_GETFD, 0); err != nil {
++			return nil, fmt.Errorf("invalid Kuasar image descriptor %d: %w", n, err)
++		}
++		unix.CloseOnExec(n)
++	}
++	return []*os.File{os.NewFile(uintptr(lower), "kuasar-lower"), os.NewFile(uintptr(upper), "kuasar-upper")}, nil
++}
++func (m *KuasarMount) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
++	files, err := kuasarFiles(m.lower, m.upper)
++	if err != nil {
++		return util.Errorf("Kuasar mount: %v", err)
++	}
++	defer files[0].Close()
++	defer files[1].Close()
++	c, err := kuasarContainer(args[0].(*config.Config), f)
++	if err != nil {
++		return util.Errorf("loading Kuasar container: %v", err)
++	}
++	if err := c.Sandbox.MountKuasarRoot(c.ID, files); err != nil {
++		return util.Errorf("mounting Kuasar root: %v", err)
++	}
++	return subcommands.ExitSuccess
++}
+diff --git a/runsc/cmd/restore.go b/runsc/cmd/restore.go
+index 32de375..577cb3c 100644
+--- a/runsc/cmd/restore.go
++++ b/runsc/cmd/restore.go
+@@ -38,6 +38,7 @@ type Restore struct {
+ 	Create
+ 
+ 	containerLoader
++	kuasarLower, kuasarUpper int
+ 
+ 	// imagePath is the path to the saved container image
+ 	imagePath string
+@@ -78,6 +79,8 @@ func (*Restore) Usage() string {
+ // SetFlags implements subcommands.Command.SetFlags.
+ func (r *Restore) SetFlags(f *flag.FlagSet) {
+ 	r.Create.SetFlags(f)
++	f.IntVar(&r.kuasarLower, "kuasar-lower-fd", -1, "authorized read-only EROFS image FD")
++	f.IntVar(&r.kuasarUpper, "kuasar-upper-fd", -1, "authorized writable ext4 image FD")
+ 	f.StringVar(&r.imagePath, "image-path", "", "directory path to saved container image")
+ 	f.BoolVar(&r.detach, "detach", false, "detach from the container's process")
+ 	f.BoolVar(&r.direct, "direct", false, "deprecated, use --direct-io=on")
+@@ -144,6 +147,19 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 		r.directIO = sandbox.DirectIOOn
+ 	}
+ 
++	var images []*os.File
++	if r.kuasarLower != -1 || r.kuasarUpper != -1 {
++		if len(r.passFDs) != 0 || r.noRootContainer {
++			return util.Errorf("Kuasar restore requires a private root without pass-fd")
++		}
++		var imageErr error
++		images, imageErr = kuasarFiles(r.kuasarLower, r.kuasarUpper)
++		if imageErr != nil {
++			return util.Errorf("Kuasar restore: %v", imageErr)
++		}
++		defer images[0].Close()
++		defer images[1].Close()
++	}
+ 	var cu cleanup.Cleanup
+ 	defer cu.Clean()
+ 
+@@ -202,7 +218,10 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 	}
+ 
+ 	log.Debugf("Restore: %v", r.imagePath)
+-	err = c.Restore(conf, r.imagePath, r.directIO, r.background, nil /* networkArgs */)
++	if len(images) != 0 && (c.ID != id || !c.IsSandboxRoot()) {
++		return util.Errorf("Kuasar restore requires an exact root container ID")
++	}
++	err = c.RestoreWithKuasarRoot(conf, r.imagePath, r.directIO, r.background, nil /* networkArgs */, images)
+ 	if err != nil {
+ 		return util.Errorf("restoring container: %v", err)
+ 	}
+diff --git a/runsc/container/container.go b/runsc/container/container.go
+index 189b5c7..f51a657 100644
+--- a/runsc/container/container.go
++++ b/runsc/container/container.go
+@@ -610,10 +610,15 @@ func (c *Container) restoreAppCPULimit() error {
+ // Restore takes a container and replaces its kernel and file system
+ // to restore a container from its state file.
+ func (c *Container) Restore(conf *config.Config, imagePath string, directIO sandbox.DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
++	return c.RestoreWithKuasarRoot(conf, imagePath, directIO, background, networkArgs, nil)
++}
++
++// RestoreWithKuasarRoot also donates an optional private pair of disk handles.
++func (c *Container) RestoreWithKuasarRoot(conf *config.Config, imagePath string, directIO sandbox.DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs, images []*os.File) error {
+ 	log.Debugf("Restore container, cid: %s", c.ID)
+ 
+ 	restore := func(conf *config.Config, spec *specs.Spec) error {
+-		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, directIO, background, networkArgs)
++		return c.Sandbox.RestoreWithKuasarRoot(conf, spec, c.ID, imagePath, directIO, background, networkArgs, images)
+ 	}
+ 	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
+ }
+diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index 54755d3..a3f15db 100644
+--- a/runsc/sandbox/sandbox.go
++++ b/runsc/sandbox/sandbox.go
+@@ -685,6 +685,11 @@ func (d DirectIO) String() string {
+ 
+ // Restore sends the restore call for a container in the sandbox.
+ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
++	return s.RestoreWithKuasarRoot(conf, spec, cid, imagePath, directIO, background, networkArgs, nil)
++}
++
++// RestoreWithKuasarRoot also donates an optional private pair of disk handles.
++func (s *Sandbox) RestoreWithKuasarRoot(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs, images []*os.File) error {
+ 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
+ 	if err := hostsettings.Handle(conf); err != nil {
+ 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
+@@ -774,6 +779,16 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
+ 		return err
+ 	}
+ 
++	// The caller keeps ownership of the descriptors until this RPC returns.
++	if len(images) != 0 {
++		if len(images) != 2 {
++			return fmt.Errorf("Kuasar restore requires two image FDs")
++		}
++		opt.HaveKuasarRoot = true
++		original := opt.Files
++		opt.Files = append(opt.Files, images...)
++		defer func() { opt.Files = original }()
++	}
+ 	// Restore the container and start the root container.
+ 	var reply sentryapi.RestoreReply
+ 	if err := conn.Call(sentryapi.ContMgrRestore, &opt, &reply); err != nil {
+@@ -3576,6 +3591,16 @@ func (s *Sandbox) DrainDentryCache(cid, path string) error {
+ 	return s.call(sentryapi.ContMgrDrainDentryCache, &args, nil)
+ }
+ 
++// MountKuasarRoot sends capabilities only. The Sentry owns the VFS path,
++// image interpretation, overlay construction and lifetime of the mount.
++func (s *Sandbox) MountKuasarRoot(cid string, files []*os.File) error {
++	args := sentryapi.MountArgs{
++		ContainerID: cid, Destination: "/sysroot", FsType: "kuasar-root",
++		FilePayload: urpc.FilePayload{Files: files},
++	}
++	return s.call(sentryapi.ContMgrMount, &args, nil)
++}
++
+ // Mount mounts a filesystem in a container.
+ func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
+ 	var files []*os.File
