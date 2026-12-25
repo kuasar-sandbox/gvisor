@@ -29,6 +29,9 @@ for f in runsc/{boot/vfs.go,boot/sentryapi/mount_hints.go,config/config.go,confi
     cp "$fork/$f" "$f"
 done
 python3 "$here/compat.py"
+sha256sum -c "$here/transaction.sha256"
+git apply --no-index "$here/transaction.patch"
+CGO_ENABLED=0 go test -buildvcs=false -mod=readonly -trimpath -count=100 runsc/boot/kuasar_gate{,_test}.go
 CGO_ENABLED=0 go test -buildvcs=false -mod=readonly -trimpath -count=10 ./pkg/ext4
 cd ..
 out=$PWD/out

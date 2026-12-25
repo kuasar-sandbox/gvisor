@@ -1,0 +1,503 @@
+diff --git a/pkg/sentry/control/lifecycle.go b/pkg/sentry/control/lifecycle.go
+index 0b71440..a6820a1 100644
+--- a/pkg/sentry/control/lifecycle.go
++++ b/pkg/sentry/control/lifecycle.go
+@@ -40,6 +40,10 @@ import (
+ 
+ // Lifecycle provides functions related to starting and stopping tasks.
+ type Lifecycle struct {
++	// Optional exclusion hooks for a retained-memory checkpoint owner.
++	EnterKuasarControl func() bool
++	LeaveKuasarControl func()
++
+ 	// Kernel is the kernel where the tasks belong to.
+ 	Kernel *kernel.Kernel
+ 
+@@ -600,12 +604,24 @@ func (l *Lifecycle) ResumeExternalNetworking(*ContainerArgs, *struct{}) error {
+ 
+ // Pause pauses the container.
+ func (l *Lifecycle) Pause(*ContainerArgs, *struct{}) error {
++	if l.EnterKuasarControl != nil {
++		if !l.EnterKuasarControl() {
++			return errors.New("Kuasar capture in progress")
++		}
++		defer l.LeaveKuasarControl()
++	}
+ 	l.Kernel.Pause()
+ 	return nil
+ }
+ 
+ // Resume resumes the container.
+ func (l *Lifecycle) Resume(*ContainerArgs, *struct{}) error {
++	if l.EnterKuasarControl != nil {
++		if !l.EnterKuasarControl() {
++			return errors.New("Kuasar capture in progress")
++		}
++		defer l.LeaveKuasarControl()
++	}
+ 	l.Kernel.Unpause()
+ 	return nil
+ }
+diff --git a/pkg/sentry/kernel/kernel.go b/pkg/sentry/kernel/kernel.go
+index adc2191..f648c64 100644
+--- a/pkg/sentry/kernel/kernel.go
++++ b/pkg/sentry/kernel/kernel.go
+@@ -812,7 +812,7 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
+ // +checklocksexclude:k.extMu
+ // +checklocksexclude:k.runningTasksMu
+ // +checklocksexclude:k.tasks.mu
+-func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
++func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool, kuasarPrepared func()) error {
+ 	// The bypass is part of the saved task state, so it is armed before the
+ 	// state is written and covers both resuming after the save and restoring.
+ 	k.armSeccompRestartSyscallBypasses()
+@@ -844,14 +844,14 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
+ 			state.EnableGraphEngine(*graphEngine)
+ 			defer state.EnableGraphEngine(prevGraphEngine)
+ 		}
+-		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
++		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup, kuasarPrepared)
+ 	})
+ }
+ 
+ // saveToLocked saves the kernel state while the kernel is paused and quiesced.
+ //
+ // Preconditions: The kernel must be paused and quiesced.
+-func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
++func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup, kuasarPrepared func()) error {
+ 	saveStart := time.Now()
+ 
+ 	// Discard unsavable mappings, such as those for host file descriptors.
+@@ -972,6 +972,11 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
+ 		}
+ 	}
+ 
++	// Both the state and memory writers are closed. Hold the existing
++	// quiescence scope across the external disk and memory transaction.
++	if kuasarPrepared != nil {
++		kuasarPrepared()
++	}
+ 	log.Infof("Overall save took [%s].", time.Since(saveStart))
+ 	return nil
+ }
+diff --git a/pkg/sentry/mm/address_space.go b/pkg/sentry/mm/address_space.go
+index 3b245a2..ebc451f 100644
+--- a/pkg/sentry/mm/address_space.go
++++ b/pkg/sentry/mm/address_space.go
+@@ -104,6 +104,16 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
+ 		setMapUnit(mapUnit)
+ 	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
+ 		setMapUnit(asyncLoadMapUnit)
++		// Keep the first fault small. Extend only forward on an adjacent
++		// access, without rounding the start down into inherited cold pages.
++		// Existing PMA and permission checks still bound every mapping.
++		if next := mm.kuasarNext.Load(); next != 0 && uint64(ar.Start) == next {
++			const mask = hostarch.Addr((1 << 18) - 1)
++			if end := (ar.End + mask) &^ mask; end >= ar.End {
++				mapAR.End = end
++			}
++		}
++		mm.kuasarNext.Store(uint64(pseg.Range().Intersect(mapAR).End))
+ 	}
+ 	if checkInvariants {
+ 		if !mapAR.IsSupersetOf(ar) {
+diff --git a/pkg/sentry/mm/mm.go b/pkg/sentry/mm/mm.go
+index 1f82599..8e1c8f4 100644
+--- a/pkg/sentry/mm/mm.go
++++ b/pkg/sentry/mm/mm.go
+@@ -57,6 +57,9 @@ type MapsCallbackFunc func(start, end hostarch.Addr, permissions hostarch.Access
+ //
+ // +stateify savable
+ type MemoryManager struct {
++	// kuasarNext is a disposable access hint. It must not survive restore.
++	kuasarNext atomicbitops.Uint64 `state:"nosave"`
++
+ 	// p and mfp are immutable.
+ 	p platform.Platform
+ 
+diff --git a/pkg/sentry/state/state.go b/pkg/sentry/state/state.go
+index c76c46c..0be7c48 100644
+--- a/pkg/sentry/state/state.go
++++ b/pkg/sentry/state/state.go
+@@ -44,6 +44,9 @@ const (
+ 
+ // SaveOpts contains save-related options.
+ type SaveOpts struct {
++	// KuasarPrepared runs synchronously inside the kernel save barrier.
++	KuasarPrepared func()
++
+ 	// Destination is the save target.
+ 	Destination io.Writer
+ 
+@@ -180,7 +183,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
+ 		vfsOpts := vfs.PrepareSaveOptions{
+ 			ValidateMetadata: opts.ValidateMetadata,
+ 		}
+-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
++		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine, opts.KuasarPrepared) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
+ 		opts.PagesMetadata = nil
+ 		opts.PagesFile = nil
+ 		opts.FSSaveOpts = nil
+diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
+index e3fa12e..a944031 100644
+--- a/runsc/boot/controller.go
++++ b/runsc/boot/controller.go
+@@ -99,7 +99,11 @@ func (c *controller) registerHandlers() {
+ 		Kernel:             l.k,
+ 		CheckDirectFSMount: l.checkDirectFSMount,
+ 	})
+-	c.srv.Register(&control.Lifecycle{Kernel: l.k})
++	c.srv.Register(&control.Lifecycle{
++		Kernel:             l.k,
++		EnterKuasarControl: c.manager.kuasar.enter,
++		LeaveKuasarControl: c.manager.kuasar.leave,
++	})
+ 	c.srv.Register(&control.Logging{})
+ 	c.srv.Register(&control.Proc{Kernel: l.k})
+ 	c.srv.Register(&control.Usage{Kernel: l.k})
+@@ -135,6 +139,8 @@ func (c *controller) stop() {
+ 
+ // containerManager manages sandbox containers.
+ type containerManager struct {
++	kuasar kuasarGate
++
+ 	// startChan is used to signal when the root container process should
+ 	// be started.
+ 	startChan chan struct{}
+@@ -347,6 +353,10 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
+ 
+ // Checkpoint pauses a sandbox and saves its state.
+ func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, _ *struct{}) error {
++	if !cm.kuasar.enter() {
++		return errors.New("Kuasar capture in progress")
++	}
++	defer cm.kuasar.leave()
+ 	log.Debugf("containerManager.Checkpoint")
+ 	o.RunscVersion = version.Version()
+ 	cm.l.lifecycleCPUs.hold()
+@@ -738,12 +748,20 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
+ 
+ // Pause pauses all tasks, blocking until they are stopped.
+ func (cm *containerManager) Pause(_, _ *struct{}) error {
++	if !cm.kuasar.enter() {
++		return errors.New("Kuasar capture in progress")
++	}
++	defer cm.kuasar.leave()
+ 	cm.l.k.Pause()
+ 	return nil
+ }
+ 
+ // Resume resumes all tasks.
+ func (cm *containerManager) Resume(_, _ *struct{}) error {
++	if !cm.kuasar.enter() {
++		return errors.New("Kuasar capture in progress")
++	}
++	defer cm.kuasar.leave()
+ 	cm.l.k.Unpause()
+ 	return control.PostResume(cm.l.k, nil)
+ }
+diff --git a/runsc/boot/kuasar_gate.go b/runsc/boot/kuasar_gate.go
+new file mode 100644
+index 0000000..ce4ea3d
+--- /dev/null
++++ b/runsc/boot/kuasar_gate.go
+@@ -0,0 +1,107 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package boot
++
++import (
++	"errors"
++	"sync"
++)
++
++// kuasarGate belongs to one running Sentry and is never serialized.
++// Its owner serializes the runsc control surface. Each new attempt must
++// have a strictly greater epoch, even after a pre-capture failure.
++type kuasarGate struct {
++	mu      sync.Mutex
++	epoch   uint64
++	phase   string
++	wake    chan struct{}
++	regular bool
++}
++
++func (g *kuasarGate) idle() bool {
++	return !g.regular && (g.phase == "" || g.phase == "aborted" || g.phase == "failed")
++}
++
++// enter serializes ordinary checkpoint/pause/resume RPCs with prepare.
++// No kernel lock may be acquired with mu held.
++func (g *kuasarGate) enter() bool {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if !g.idle() {
++		return false
++	}
++	g.regular = true
++	return true
++}
++func (g *kuasarGate) leave() {
++	g.mu.Lock()
++	g.regular = false
++	g.mu.Unlock()
++}
++
++func (g *kuasarGate) begin(epoch uint64) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if !g.idle() || epoch <= g.epoch {
++		return errors.New("busy or stale Kuasar epoch")
++	}
++	g.epoch = epoch
++	g.phase = "preparing"
++	g.wake = make(chan struct{})
++	return nil
++}
++
++// hold runs at the end of saveToLocked, before timers, fd notifications,
++// networking, VFS or tasks resume. Only confirmed abort opens the gate.
++// Retire keeps it shut through owner-directed process termination.
++func (g *kuasarGate) hold(ready chan<- error) {
++	g.mu.Lock()
++	wake := g.wake
++	g.phase = "prepared"
++	g.mu.Unlock()
++	ready <- nil
++	<-wake
++}
++
++func (g *kuasarGate) finish(err error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	switch {
++	case g.phase == "preparing":
++		g.phase = "failed"
++	case g.phase == "aborting" && err == nil:
++		g.phase = "aborted"
++	default:
++		// Never authorize further activity after a failed resume.
++		g.phase = "broken"
++	}
++}
++
++func (g *kuasarGate) decide(epoch uint64, action string) (string, error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if epoch == 0 || epoch != g.epoch {
++		return "", errors.New("unknown Kuasar epoch")
++	}
++	switch action {
++	case "query":
++	case "abort":
++		switch g.phase {
++		case "aborted", "aborting":
++		case "prepared":
++			g.phase = "aborting"
++			close(g.wake)
++		default:
++			return "", errors.New("cannot abort Kuasar epoch")
++		}
++	case "retire":
++		if g.phase != "prepared" && g.phase != "retiring" {
++			return "", errors.New("cannot retire Kuasar epoch")
++		}
++		g.phase = "retiring"
++	default:
++		return "", errors.New("invalid Kuasar decision")
++	}
++	return g.phase, nil
++}
+diff --git a/runsc/boot/kuasar_gate_test.go b/runsc/boot/kuasar_gate_test.go
+new file mode 100644
+index 0000000..9ab48ee
+--- /dev/null
++++ b/runsc/boot/kuasar_gate_test.go
+@@ -0,0 +1,100 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package boot
++
++import (
++	"errors"
++	"sync"
++	"testing"
++)
++
++func TestKuasarAbort(t *testing.T) {
++	var g kuasarGate
++	if !g.enter() || g.begin(1) == nil {
++		t.Fatal("overlapped ordinary operation")
++	}
++	g.leave()
++	if g.begin(0) == nil || g.begin(1) != nil || g.begin(2) == nil || g.enter() {
++		t.Fatal("invalid admission")
++	}
++	if _, err := g.decide(1, "abort"); err == nil {
++		t.Fatal("aborted before prepared")
++	}
++	g.finish(errors.New("failed save"))
++	if g.begin(1) == nil || g.begin(2) != nil {
++		t.Fatal("stale epoch accepted")
++	}
++	ready := make(chan error, 1)
++	done := make(chan struct{})
++	go func() { g.hold(ready); g.finish(nil); close(done) }()
++	<-ready
++	if _, e := g.decide(1, "abort"); e == nil {
++		t.Fatal("stale decision accepted")
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 16; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if _, e := g.decide(2, "abort"); e != nil {
++				t.Error(e)
++			}
++		}()
++	}
++	wg.Wait()
++	<-done
++	if s, e := g.decide(2, "query"); e != nil || s != "aborted" {
++		t.Fatalf("status %q %v", s, e)
++	}
++	if _, e := g.decide(2, "retire"); e == nil {
++		t.Fatal("conflicting decision accepted")
++	}
++	if g.begin(3) != nil {
++		t.Fatal("failed to retry")
++	}
++}
++
++func TestKuasarRetire(t *testing.T) {
++	var g kuasarGate
++	if g.begin(1) != nil {
++		t.Fatal("begin")
++	}
++	ready := make(chan error, 1)
++	done := make(chan struct{})
++	go func() { g.hold(ready); close(done) }()
++	<-ready
++	for _, a := range []string{"retire", "query", "retire"} {
++		if s, e := g.decide(1, a); e != nil || s != "retiring" {
++			t.Fatalf("%q %v", s, e)
++		}
++	}
++	if _, e := g.decide(1, "abort"); e == nil || g.enter() || g.begin(2) == nil {
++		t.Fatal("terminal fence lost")
++	}
++	select {
++	case <-g.wake:
++		t.Fatal("retire released the save")
++	default:
++	}
++	close(g.wake) // Test teardown stands in for process death.
++	<-done
++}
++
++func TestKuasarAbortFailure(t *testing.T) {
++	var g kuasarGate
++	if g.begin(1) != nil {
++		t.Fatal("begin")
++	}
++	ready := make(chan error, 1)
++	done := make(chan struct{})
++	go func() { g.hold(ready); g.finish(errors.New("resume failed")); close(done) }()
++	<-ready
++	if _, err := g.decide(1, "abort"); err != nil {
++		t.Fatal(err)
++	}
++	<-done
++	if s, _ := g.decide(1, "query"); s != "broken" || g.enter() || g.begin(2) == nil {
++		t.Fatal("admitted broken execution")
++	}
++}
+diff --git a/runsc/boot/kuasar_rpc.go b/runsc/boot/kuasar_rpc.go
+new file mode 100644
+index 0000000..1bb2866
+--- /dev/null
++++ b/runsc/boot/kuasar_rpc.go
+@@ -0,0 +1,80 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package boot
++
++import (
++	"errors"
++
++	"gvisor.dev/gvisor/pkg/sentry/control"
++	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
++)
++
++// KuasarPrepareOpts is limited to the local, three-file retained-MF protocol.
++type KuasarPrepareOpts struct {
++	controlapi.SaveOpts
++	Epoch uint64
++}
++
++// KuasarDecision is sent by the exclusive owner of a running Sentry.
++type KuasarDecision struct {
++	Epoch  uint64
++	Action string
++}
++
++// KuasarPrepare acknowledges capture only after state and page writers
++// are closed. The outer pause must outlive this transaction. A lost reply
++// does not abort capture. Query this same Sentry and epoch to reconcile.
++func (cm *containerManager) KuasarPrepare(o *KuasarPrepareOpts, phase *string) error {
++	if !o.HavePagesFile || !o.Resume || o.UseCheckpointGofer || len(o.SplitFSCheckpointPaths) != 0 || o.ExecOpts.Argv != "" || o.CudaCheckpointPath != "" || o.AppMFExcludeCommittedZeroPages {
++		return errors.New("unsupported Kuasar save options")
++	}
++	if err := cm.kuasar.begin(o.Epoch); err != nil {
++		return err
++	}
++	if !cm.l.k.IsPaused() {
++		err := errors.New("Kuasar capture requires outer pause")
++		cm.kuasar.finish(err)
++		return err
++	}
++	opts, err := control.ConvertToStateSaveOpts(&o.SaveOpts)
++	if err != nil {
++		cm.kuasar.finish(err)
++		return err
++	}
++	// ConvertToStateSaveOpts transfers or duplicates all three descriptors.
++	// The save goroutine owns them independently of the requesting connection.
++	ready := make(chan error, 1)
++	held := false
++	opts.KuasarPrepared = func() { held = true; cm.kuasar.hold(ready) }
++	exec := o.ExecOpts
++	go func() {
++		cm.l.lifecycleCPUs.hold()
++		err := cm.l.saveWithOpts(opts, &exec)
++		if err == nil {
++			err = cm.l.waitResume()
++		}
++		cm.l.lifecycleCPUs.release()
++		err = errors.Join(err, opts.Close())
++		if !held && err == nil {
++			err = errors.New("Kuasar save skipped the capture barrier")
++		}
++		cm.kuasar.finish(err)
++		if !held {
++			ready <- err
++		}
++	}()
++	if err := <-ready; err != nil {
++		return err
++	}
++	*phase = "prepared"
++	return nil
++}
++
++// KuasarDecide accepts query, abort, and retire. Wait for aborted before
++// resuming the outer pause. Retiring is terminal until the owner reaps us.
++func (cm *containerManager) KuasarDecide(o *KuasarDecision, phase *string) error {
++	s, err := cm.kuasar.decide(o.Epoch, o.Action)
++	*phase = s
++	return err
++}
