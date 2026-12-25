@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const probe = "/sysroot/bin/probe"
@@ -29,6 +30,35 @@ func denied(err error) {
 		panic(fmt.Sprintf("wanted EACCES, got %v", err))
 	}
 }
+func peerPID(c *net.UnixConn, want int) {
+	raw, err := c.SyscallConn()
+	must(err)
+	var peer *syscall.Ucred
+	var sockErr error
+	must(raw.Control(func(fd uintptr) {
+		peer, sockErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}))
+	must(sockErr)
+	if int(peer.Pid) != want {
+		panic(fmt.Sprintf("SO_PEERCRED pid=%d, want %d", peer.Pid, want))
+	}
+}
+
+func checkCredentials(network string) {
+	name := "@test-peer-" + network
+	l, err := net.ListenUnix(network, &net.UnixAddr{Name: name, Net: network})
+	must(err)
+	defer l.Close()
+	child := exec.Command(probe, "peer", network, name)
+	child.Stderr = os.Stderr
+	must(child.Start())
+	c, err := l.AcceptUnix()
+	must(err)
+	defer c.Close()
+	peerPID(c, child.Process.Pid)
+	must(child.Wait())
+}
+
 func main() {
 	switch os.Args[1] {
 	case "wait":
@@ -62,6 +92,18 @@ func main() {
 			}
 			fmt.Printf(" %s", f.Name())
 		}
+	case "time":
+		var ts syscall.Timespec
+		_, _, e := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, 0, uintptr(unsafe.Pointer(&ts)), 0)
+		if e != 0 {
+			panic(e)
+		}
+		fmt.Printf("%d %d", ts.Nano(), time.Now().UnixNano())
+	case "peer":
+		c, err := net.DialUnix(os.Args[2], nil, &net.UnixAddr{Name: os.Args[3], Net: os.Args[2]})
+		must(err)
+		defer c.Close()
+		peerPID(c, os.Getppid())
 	case "write":
 		must(os.WriteFile("/sysroot/tmpfile", []byte("42"), 0600))
 	case "read":
@@ -87,6 +129,8 @@ func main() {
 		denied(err)
 		_, err = net.Listen("unix", address+"-other")
 		denied(err)
+		checkCredentials("unixpacket")
+		checkCredentials("unix")
 		l, err := net.Listen("unix", "@test-app")
 		must(err)
 		l.Close()
