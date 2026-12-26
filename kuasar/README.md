@@ -54,6 +54,52 @@ is supported. The disk handles travel in a dedicated SCM_RIGHTS payload.
 Neither application pass-fd slots nor saved host paths are used for binding.
 A missing pair, changed disk length or mismatched build fails recovery.
 
+## One TAP per sandbox
+
+The executor implements the Sentry side of
+[sandboxer#612](https://github.com/kuasar-sandbox/sandboxer/issues/612).
+Omit both network flags to keep the loopback-only behavior. For external
+connectivity the supervisor must authorize a single raw TAP queue, configure
+the host network and enforce its policy. Leave the queue attached to the
+intended namespace. Use `IFF_TAP | IFF_NO_PI` without virtio headers or
+multi-queue. Keep both TCP migration switches off.
+
+Use the existing global flags including `--network=none`,
+`--allow-connected-on-save=false` and `--allow-live-tcp-migration=false`.
+The runtime can start with just the MAC. In this phase eth0 has no IPv4
+address, no external routes and no carrier. Configure it once over the private
+control socket before launching the workload. This example uses an inherited
+TAP FD on the first invocation only.
+
+```sh
+runsc "$@" run --detach --kuasar-tap-fd=3 --kuasar-net=02:00:00:00:00:16 ID
+net=192.0.2.2/24,02:00:00:00:00:16,192.0.2.1,1400
+runsc "$@" kuasar-network --kuasar-net="$net" ID
+```
+
+If all four fields are available at runtime creation, pass the full value to
+`run` and skip `kuasar-network`. Supply a unicast Ethernet MAC, a guest IPv4
+prefix, a distinct IPv4 gateway and an MTU from 576 through 9000. An off-link
+gateway gets a host route. The launcher must tear down the runtime on an
+ambiguous launch. Pending configuration cannot be checkpointed.
+
+Checkpoint metadata binds the interface name, address and prefix, MAC,
+gateway and MTU. At restore authorize and attach a fresh queue with the same
+guest identity. The following example assumes inherited disk FDs 3 and 4,
+checkpoint directory FD 5 and TAP FD 6.
+
+```sh
+runsc "$@" restore --detach --direct-io=off --background=true \
+  --image-path=/proc/self/fd/5 --kuasar-lower-fd=3 --kuasar-upper-fd=4 \
+  --kuasar-tap-fd=6 --kuasar-net="$net" NEW_ID
+```
+
+Release the supervisor's per-attempt queue FD after handoff and discard any
+failed target. Keep the source queue through prepare and abort. Retirement
+releases it. On restore, listeners and loopback connections survive, while
+applications need to reconnect external TCP streams. The checkpoint cannot
+authorize host resources.
+
 ## Integration test
 
 Use an isolated disposable Linux amd64 host with user namespaces and
@@ -64,3 +110,12 @@ then run `sudo python3 -B integration.py /absolute/path/to/runsc` in that
 directory. The test covers late binding, rejection cases, control isolation,
 capture, new-container restore, PID 1 state and a persisted write. It copies
 pages for this test only. Production serves them on demand.
+
+For the TAP test ensure that the host also supports /dev/net/tun, iproute2,
+systrap, userfaultfd and passwordless sudo for the isolated test. From the
+repository root run
+`bash kuasar/test/network/repeat.sh /absolute/path/to/runsc 2`.
+Each round runs in fresh network and mount namespaces. Odd rounds use
+two-phase launch and even rounds supply the full network at cold start.
+Each checks two aborts, two rejected restores, two successful restores,
+listener and stream behavior and removal of all temporary interfaces.

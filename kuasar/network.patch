@@ -1,0 +1,538 @@
+diff --git a/runsc/boot/kuasar_network.go b/runsc/boot/kuasar_network.go
+new file mode 100644
+index 0000000..9259dca
+--- /dev/null
++++ b/runsc/boot/kuasar_network.go
+@@ -0,0 +1,67 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package boot
++
++import (
++	"fmt"
++
++	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/runsc/boot/sentryapi"
++)
++
++// KuasarNetwork permits one address assignment on a cold L2-only runtime.
++// The supervisor destroys the runtime on an ambiguous or failed launch.
++func (cm *containerManager) KuasarNetwork(req *sentryapi.KuasarNetworkOpts, _ *struct{}) error {
++	next, err := sentryapi.ParseKuasarNetwork(req.Setting, false)
++	if err != nil {
++		return err
++	}
++	if !cm.kuasar.enter() {
++		return fmt.Errorf("Kuasar capture in progress")
++	}
++	defer cm.kuasar.leave()
++	l := cm.l
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	old := l.networkArgs
++	if l.state != started || req.CID != l.root.cid || l.root.spec.Annotations[sentryapi.KuasarRootAnnotation] != "v1" || old == nil || old.KuasarNetwork == "" || !old.PauseExternalNetworking || len(old.FDBasedLinks) != 1 {
++		return fmt.Errorf("Kuasar requires a pending cold network")
++	}
++	link := next.FDBasedLinks[0]
++	if old.KuasarNetwork != link.LinkAddress.String() {
++		return fmt.Errorf("Kuasar MAC mismatch")
++	}
++	eps, ok := l.k.RootNetworkNamespace().Stack().(*netstack.Stack)
++	if !ok {
++		return fmt.Errorf("Kuasar requires netstack")
++	}
++	s := eps.Stack
++	id := tcpip.NICID(link.InterfaceIndex)
++	info, ok := s.SingleNICInfo(id)
++	if !ok || info.Name != link.Name || info.LinkAddress != tcpip.LinkAddress(link.LinkAddress) {
++		return fmt.Errorf("Kuasar TAP identity mismatch")
++	}
++	routes := s.GetRouteTable()
++	for _, r := range append(link.Routes, next.Defaultv4Gateway.Route) {
++		rt, err := toTcpipRoute(&r, id)
++		if err != nil {
++			return err
++		}
++		routes = append(routes, rt)
++	}
++	if err := s.SetNICMTU(id, uint32(link.MTU)); err != nil {
++		return fmt.Errorf("Kuasar MTU: %s", err)
++	}
++	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: link.Addresses[0]}
++	if err := s.AddProtocolAddress(id, addr, stack.AddressProperties{}); err != nil {
++		return fmt.Errorf("Kuasar address: %s", err)
++	}
++	s.SetRouteTable(routes)
++	s.EnableAllNonLoopbackNICs()
++	l.networkArgs = next
++	return nil
++}
+diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
+index bb421ac..677dff1 100644
+--- a/runsc/boot/restore.go
++++ b/runsc/boot/restore.go
+@@ -379,6 +379,19 @@ func (r *restoreMounts) String() string {
+ }
+ 
+ const kuasarRootKey = "kuasar_root_v1"
++const kuasarNetworkKey = "kuasar_network_v1"
++
++func (l *Loader) kuasarLogicalNetwork() (string, error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if l.networkArgs != nil {
++		if l.networkArgs.KuasarNetwork != "" && l.networkArgs.PauseExternalNetworking {
++			return "", fmt.Errorf("Kuasar network still pending")
++		}
++		return l.networkArgs.KuasarNetwork, nil
++	}
++	return "", nil
++}
+ 
+ func (r *restorer) restore(l *Loader) error {
+ 	log.Infof("Starting to restore %d containers", len(r.containers))
+@@ -391,6 +404,9 @@ func (r *restorer) restore(l *Loader) error {
+ 	if l.root.conf.Network != config.NetworkSandbox && l.root.conf.Network != config.NetworkNone && l.root.conf.Network != config.NetworkHost {
+ 		return fmt.Errorf("checkpoint not supported when using %s networking", l.root.conf.Network)
+ 	}
++	if current, err := l.kuasarLogicalNetwork(); err != nil || r.metadata[kuasarNetworkKey] != current {
++		return fmt.Errorf("Kuasar network identity mismatch")
++	}
+ 	// Checkpoints without the network key predate hostinet support.
+ 	savedNetwork, ok := r.metadata[networkKey]
+ 	if !ok {
+@@ -993,6 +1009,12 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
+ 	saveOpts.Metadata[VersionKey] = version.Version()
+ 
+ 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
++	delete(saveOpts.Metadata, kuasarNetworkKey)
++	if key, err := l.kuasarLogicalNetwork(); err != nil {
++		return err
++	} else if key != "" {
++		saveOpts.Metadata[kuasarNetworkKey] = key
++	}
+ 	if l.noRootContainer.enabled {
+ 		saveOpts.Metadata[noRootContainerKey] = "true"
+ 	}
+diff --git a/runsc/boot/sentryapi/kuasar_network.go b/runsc/boot/sentryapi/kuasar_network.go
+new file mode 100644
+index 0000000..3ab3c18
+--- /dev/null
++++ b/runsc/boot/sentryapi/kuasar_network.go
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package sentryapi
++
++import (
++	"fmt"
++	"net"
++	"net/netip"
++	"strconv"
++	"strings"
++)
++
++// ContMgrKuasarNetwork finishes a cold start on the already attached TAP.
++const ContMgrKuasarNetwork = "containerManager.KuasarNetwork"
++
++// KuasarNetworkOpts contains only guest-visible information.
++type KuasarNetworkOpts struct {
++	CID     string
++	Setting string
++}
++
++func usableIPv4(ip netip.Addr) bool {
++	return ip.Is4() && !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsMulticast() && ip.As4()[0] != 0 && ip.As4()[0] < 240
++}
++
++// ParseKuasarNetwork constructs the exact same routes for a cold launch
++// and a restore. Only the cold runtime may initially supply just the MAC.
++// In that case eth0 is disabled, with no assigned IP or default route.
++func ParseKuasarNetwork(setting string, allowPending bool) (*CreateLinksAndRoutesArgs, error) {
++	fields := strings.Split(setting, ",")
++	pending := len(fields) == 1 && allowPending
++	if pending {
++		fields = []string{"", setting, "", ""}
++	}
++	if len(fields) != 4 {
++		return nil, fmt.Errorf("expected IPv4 CIDR,MAC,gateway,MTU")
++	}
++	mac, err := net.ParseMAC(fields[1])
++	if err != nil || len(mac) != 6 || mac[0]&1 != 0 || mac.String() == "00:00:00:00:00:00" {
++		return nil, fmt.Errorf("invalid Ethernet MAC")
++	}
++	args := &CreateLinksAndRoutesArgs{
++		LoopbackLinks:           []LoopbackLink{DefaultLoopbackLink},
++		FDBasedLinks:            []FDBasedLink{{Name: "eth0", InterfaceIndex: 2, LinkAddress: mac, NumChannels: 1, ProcessorsPerChannel: 1, MTU: 1500}},
++		PauseExternalNetworking: pending,
++	}
++	if pending {
++		args.KuasarNetwork = mac.String()
++		return args, nil
++	}
++	ip, err := netip.ParsePrefix(fields[0])
++	if err != nil || !usableIPv4(ip.Addr()) {
++		return nil, fmt.Errorf("invalid IPv4 prefix")
++	}
++	gw, err := netip.ParseAddr(fields[2])
++	if err != nil || !usableIPv4(gw) || gw == ip.Addr() {
++		return nil, fmt.Errorf("invalid IPv4 gateway")
++	}
++	mtu, err := strconv.Atoi(fields[3])
++	if err != nil || mtu < 576 || mtu > 9000 {
++		return nil, fmt.Errorf("invalid MTU")
++	}
++	link := &args.FDBasedLinks[0]
++	link.MTU = mtu
++	link.Addresses = []netip.Prefix{ip}
++	link.Routes = []Route{{Destination: ip.Masked()}}
++	if !ip.Contains(gw) {
++		link.Routes = append(link.Routes, Route{Destination: netip.PrefixFrom(gw, 32)})
++	}
++	args.Defaultv4Gateway = DefaultRoute{Name: link.Name, Route: Route{Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0), Gateway: gw}}
++	args.KuasarNetwork = fmt.Sprintf("%s,%v,%s,%v,%d", link.Name, ip, mac, gw, mtu)
++	return args, nil
++}
+diff --git a/runsc/boot/sentryapi/network.go b/runsc/boot/sentryapi/network.go
+index 75c17e8..7927988 100644
+--- a/runsc/boot/sentryapi/network.go
++++ b/runsc/boot/sentryapi/network.go
+@@ -190,6 +190,8 @@ type CreateLinksAndRoutesArgs struct {
+ 
+ 	// IsRestore indicates whether this is part of a restore flow.
+ 	IsRestore bool
++	// KuasarNetwork is the logical identity only, excluding any host attachment.
++	KuasarNetwork string
+ }
+ 
+ // NetworkInitPluginStack initializes third-party network stack.
+diff --git a/runsc/cli/maincli/maincli.go b/runsc/cli/maincli/maincli.go
+index 5fd8f26..f0cc2b5 100644
+--- a/runsc/cli/maincli/maincli.go
++++ b/runsc/cli/maincli/maincli.go
+@@ -47,24 +47,25 @@ func Main() {
+ func commands() (map[util.SubCommand]string, []subcommands.Command) {
+ 	cmds := map[util.SubCommand]string{
+ 		// Register OCI user-facing runsc commands.
+-		new(cmd.Checkpoint):  userGroup,
+-		new(cmd.Create):      userGroup,
+-		new(cmd.Delete):      userGroup,
+-		new(cmd.Events):      userGroup,
+-		new(cmd.Exec):        userGroup,
+-		new(cmd.Kill):        userGroup,
+-		new(cmd.List):        userGroup,
+-		new(cmd.PS):          userGroup,
+-		new(cmd.Pause):       userGroup,
+-		new(cmd.KuasarMount): userGroup,
+-		new(cmd.Restore):     userGroup,
+-		new(cmd.Resume):      userGroup,
+-		new(cmd.Run):         userGroup,
+-		new(cmd.Spec):        userGroup,
+-		new(cmd.Start):       userGroup,
+-		new(cmd.State):       userGroup,
+-		new(cmd.Update):      userGroup,
+-		new(cmd.Wait):        userGroup,
++		new(cmd.Checkpoint):    userGroup,
++		new(cmd.Create):        userGroup,
++		new(cmd.Delete):        userGroup,
++		new(cmd.Events):        userGroup,
++		new(cmd.Exec):          userGroup,
++		new(cmd.Kill):          userGroup,
++		new(cmd.List):          userGroup,
++		new(cmd.PS):            userGroup,
++		new(cmd.Pause):         userGroup,
++		new(cmd.KuasarMount):   userGroup,
++		new(cmd.KuasarNetwork): userGroup,
++		new(cmd.Restore):       userGroup,
++		new(cmd.Resume):        userGroup,
++		new(cmd.Run):           userGroup,
++		new(cmd.Spec):          userGroup,
++		new(cmd.Start):         userGroup,
++		new(cmd.State):         userGroup,
++		new(cmd.Update):        userGroup,
++		new(cmd.Wait):          userGroup,
+ 
+ 		// Non-OCI user-facing runsc commands.
+ 		new(cmd.Do):           userGroup,
+diff --git a/runsc/cmd/kuasar_net.go b/runsc/cmd/kuasar_net.go
+new file mode 100644
+index 0000000..d4d5bad
+--- /dev/null
++++ b/runsc/cmd/kuasar_net.go
+@@ -0,0 +1,83 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package cmd
++
++import (
++	"context"
++	"fmt"
++	"os"
++
++	"github.com/google/subcommands"
++	specs "github.com/opencontainers/runtime-spec/specs-go"
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/runsc/boot/sentryapi"
++	"gvisor.dev/gvisor/runsc/cmd/util"
++	"gvisor.dev/gvisor/runsc/config"
++	"gvisor.dev/gvisor/runsc/flag"
++)
++
++type kuasarNet struct {
++	fd      int
++	setting string
++}
++
++func (n *kuasarNet) flags(f *flag.FlagSet) {
++	f.IntVar(&n.fd, "kuasar-tap-fd", -1, "single raw Ethernet TAP queue")
++	f.StringVar(&n.setting, "kuasar-net", "", "IPv4 CIDR,MAC,gateway,MTU or MAC for two-phase launch")
++}
++
++func (n *kuasarNet) args(c *config.Config, restore, conflicting bool) (*sentryapi.CreateLinksAndRoutesArgs, error) {
++	if n.fd == -1 && n.setting == "" {
++		return nil, nil
++	}
++	if n.fd < 3 || conflicting || c.Network != config.NetworkNone || c.AllowLiveTCPMigration || c.AllowConnectedOnSave || c.Rootless {
++		return nil, fmt.Errorf("require a private Kuasar root, isolated netstack and raw TAP without TCP migration")
++	}
++	args, err := sentryapi.ParseKuasarNetwork(n.setting, !restore)
++	if err != nil {
++		return nil, err
++	}
++	ifr, err := unix.NewIfreq("")
++	if err != nil {
++		return nil, err
++	}
++	if err := unix.IoctlIfreq(n.fd, unix.TUNGETIFF, ifr); err != nil {
++		return nil, fmt.Errorf("TUNGETIFF: %w", err)
++	}
++	if flags := ifr.Uint16(); flags&(unix.IFF_TAP|unix.IFF_TUN|unix.IFF_NO_PI|unix.IFF_VNET_HDR|unix.IFF_MULTI_QUEUE) != unix.IFF_TAP|unix.IFF_NO_PI {
++		return nil, fmt.Errorf("expected raw single-queue TAP (flags=%#x)", flags)
++	}
++	unix.CloseOnExec(n.fd)
++	if err := unix.SetNonblock(n.fd, true); err != nil {
++		return nil, err
++	}
++	args.IsRestore = restore
++	args.Files = []*os.File{os.NewFile(uintptr(n.fd), "kuasar-net")}
++	return args, nil
++}
++
++// KuasarNetwork configures the attached device just before workload launch.
++type KuasarNetwork struct{ setting string }
++
++func (*KuasarNetwork) Name() string     { return "kuasar-network" }
++func (*KuasarNetwork) Synopsis() string { return "configure the authorized Kuasar TAP" }
++func (*KuasarNetwork) Usage() string {
++	return "kuasar-network --kuasar-net=IPCIDR,MAC,GATEWAY,MTU <container id>\n"
++}
++func (n *KuasarNetwork) SetFlags(f *flag.FlagSet) {
++	f.StringVar(&n.setting, "kuasar-net", "", "IPv4 CIDR,MAC,gateway,MTU")
++}
++func (*KuasarNetwork) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
++	return (&KuasarMount{}).FetchSpec(conf, f)
++}
++func (n *KuasarNetwork) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
++	c, err := kuasarContainer(args[0].(*config.Config), f)
++	if err != nil {
++		return util.Errorf("loading Kuasar container: %v", err)
++	}
++	if err := c.Sandbox.ConfigureKuasarNetwork(c.ID, n.setting); err != nil {
++		return util.Errorf("configuring Kuasar network: %v", err)
++	}
++	return subcommands.ExitSuccess
++}
+diff --git a/runsc/cmd/restore.go b/runsc/cmd/restore.go
+index 577cb3c..b0d62af 100644
+--- a/runsc/cmd/restore.go
++++ b/runsc/cmd/restore.go
+@@ -36,6 +36,7 @@ import (
+ type Restore struct {
+ 	// Restore flags are a super-set of those for Create.
+ 	Create
++	net kuasarNet
+ 
+ 	containerLoader
+ 	kuasarLower, kuasarUpper int
+@@ -79,6 +80,7 @@ func (*Restore) Usage() string {
+ // SetFlags implements subcommands.Command.SetFlags.
+ func (r *Restore) SetFlags(f *flag.FlagSet) {
+ 	r.Create.SetFlags(f)
++	r.net.flags(f)
+ 	f.IntVar(&r.kuasarLower, "kuasar-lower-fd", -1, "authorized read-only EROFS image FD")
+ 	f.IntVar(&r.kuasarUpper, "kuasar-upper-fd", -1, "authorized writable ext4 image FD")
+ 	f.StringVar(&r.imagePath, "image-path", "", "directory path to saved container image")
+@@ -147,6 +149,13 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 		r.directIO = sandbox.DirectIOOn
+ 	}
+ 
++	networkArgs, netErr := r.net.args(conf, true, len(r.passFDs) != 0 || r.noRootContainer || r.net.fd == r.kuasarLower || r.net.fd == r.kuasarUpper || r.kuasarLower < 3 || r.kuasarUpper < 3)
++	if netErr != nil {
++		return util.Errorf("Kuasar restore network: %v", netErr)
++	}
++	if networkArgs != nil {
++		defer networkArgs.Close()
++	}
+ 	var images []*os.File
+ 	if r.kuasarLower != -1 || r.kuasarUpper != -1 {
+ 		if len(r.passFDs) != 0 || r.noRootContainer {
+@@ -221,7 +230,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 	if len(images) != 0 && (c.ID != id || !c.IsSandboxRoot()) {
+ 		return util.Errorf("Kuasar restore requires an exact root container ID")
+ 	}
+-	err = c.RestoreWithKuasarRoot(conf, r.imagePath, r.directIO, r.background, nil /* networkArgs */, images)
++	err = c.RestoreWithKuasarRoot(conf, r.imagePath, r.directIO, r.background, networkArgs, images)
+ 	if err != nil {
+ 		return util.Errorf("restoring container: %v", err)
+ 	}
+diff --git a/runsc/cmd/run.go b/runsc/cmd/run.go
+index 6a5e3bb..eb9cd3c 100644
+--- a/runsc/cmd/run.go
++++ b/runsc/cmd/run.go
+@@ -23,6 +23,7 @@ import (
+ 	specs "github.com/opencontainers/runtime-spec/specs-go"
+ 	"golang.org/x/sys/unix"
+ 	"gvisor.dev/gvisor/pkg/log"
++	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+ 	"gvisor.dev/gvisor/runsc/cmd/util"
+ 	"gvisor.dev/gvisor/runsc/config"
+ 	"gvisor.dev/gvisor/runsc/container"
+@@ -35,6 +36,7 @@ import (
+ type Run struct {
+ 	// Run flags are a super-set of those for Create.
+ 	Create
++	net kuasarNet
+ 
+ 	// detach indicates that runsc has to start a process and exit without waiting it.
+ 	detach bool
+@@ -66,6 +68,7 @@ func (r *Run) SetFlags(f *flag.FlagSet) {
+ 	f.BoolVar(&r.detach, "detach", false, "detach from the container's process")
+ 	f.IntVar(&r.execFD, "exec-fd", -1, "host file descriptor used for program execution")
+ 	r.Create.SetFlags(f)
++	r.net.flags(f)
+ }
+ 
+ // FetchSpec implements util.SubCommand.FetchSpec.
+@@ -156,7 +159,14 @@ func (r *Run) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomman
+ 		FSRestoreDirect:     r.fsRestoreDirect,
+ 		NoRootContainer:     r.noRootContainer,
+ 	}
+-	ws, err := container.Run(conf, runArgs)
++	networkArgs, err := r.net.args(conf, false, len(r.passFDs) != 0 || r.noRootContainer || r.execFD >= 0 || !specutils.IsRootContainer(spec) || spec.Annotations[sentryapi.KuasarRootAnnotation] != "v1")
++	if err != nil {
++		return util.Errorf("Kuasar network: %v", err)
++	}
++	if networkArgs != nil {
++		defer networkArgs.Close()
++	}
++	ws, err := container.RunWithKuasarNetwork(conf, runArgs, networkArgs)
+ 	if err != nil {
+ 		return util.Errorf("running container: %v", err)
+ 	}
+diff --git a/runsc/container/container.go b/runsc/container/container.go
+index f51a657..f7e3a89 100644
+--- a/runsc/container/container.go
++++ b/runsc/container/container.go
+@@ -784,6 +784,12 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
+ 
+ // Run is a helper that calls Create + Start + Wait.
+ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
++	return RunWithKuasarNetwork(conf, args, nil)
++}
++
++// RunWithKuasarNetwork optionally attaches a Kuasar TAP to the root.
++// StartRootWithKuasarNetwork consumes its FDs on handoff.
++func RunWithKuasarNetwork(conf *config.Config, args Args, networkArgs *sentryapi.CreateLinksAndRoutesArgs) (unix.WaitStatus, error) {
+ 	log.Debugf("Run container, cid: %s, rootDir: %q", args.ID, conf.RootDir)
+ 	c, err := New(conf, args)
+ 	if err != nil {
+@@ -796,7 +802,15 @@ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
+ 	})
+ 	defer cu.Clean()
+ 
+-	if err := c.Start(conf); err != nil {
++	if networkArgs == nil {
++		err = c.Start(conf)
++	} else {
++		startRoot := func(conf *config.Config, spec *specs.Spec) error {
++			return c.Sandbox.StartRootWithKuasarNetwork(conf, spec, networkArgs)
++		}
++		err = c.startImpl(conf, "start", startRoot, c.Sandbox.StartSubcontainer)
++	}
++	if err != nil {
+ 		return 0, fmt.Errorf("starting container: %v", err)
+ 	}
+ 
+diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index a3f15db..f6a914c 100644
+--- a/runsc/sandbox/sandbox.go
++++ b/runsc/sandbox/sandbox.go
+@@ -522,6 +522,11 @@ func getDisableIPv6(spec *specs.Spec) (bool, error) {
+ 
+ // StartRoot starts running the root container process inside the sandbox.
+ func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
++	return s.StartRootWithKuasarNetwork(conf, spec, nil)
++}
++
++// StartRootWithKuasarNetwork donates an optional prebound raw TAP.
++func (s *Sandbox) StartRootWithKuasarNetwork(conf *config.Config, spec *specs.Spec, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+ 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
+ 	if err := hostsettings.Handle(conf); err != nil {
+ 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
+@@ -540,7 +545,14 @@ func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
+ 		return err
+ 	}
+ 	// Configure the network.
+-	linkFiles, err := s.setupNetwork(conn, pid, spec, conf, disableIPv6, false)
++	var linkFiles parkedFDs
++	if networkArgs != nil {
++		err = conn.Call(sentryapi.ContMgrSetNetworkArgs, networkArgs, nil)
++		networkArgs.Close()
++		networkArgs.Files = nil
++	} else {
++		linkFiles, err = s.setupNetwork(conn, pid, spec, conf, disableIPv6, false)
++	}
+ 	if err != nil {
+ 		return fmt.Errorf("setting up network: %w", err)
+ 	}
+@@ -753,7 +765,9 @@ func (s *Sandbox) RestoreWithKuasarRoot(conf *config.Config, spec *specs.Spec, c
+ 		}
+ 		defer linkFiles.close()
+ 	} else {
+-		linkFiles = slowLinkFiles(networkArgs)
++		if networkArgs.KuasarNetwork == "" {
++			linkFiles = slowLinkFiles(networkArgs)
++		}
+ 		if conf.Netgofer.Enabled() {
+ 			log.Warningf("Netgofer proxy is enabled (--netgofer=%s) but custom network args are provided for restore; netgofer will not be started", conf.Netgofer)
+ 		} else if s.PasstBinary != "" {
+@@ -765,6 +779,10 @@ func (s *Sandbox) RestoreWithKuasarRoot(conf *config.Config, spec *specs.Spec, c
+ 		if err := conn.Call(sentryapi.ContMgrSetNetworkArgs, networkArgs, nil); err != nil {
+ 			return fmt.Errorf("setting network args: %w", err)
+ 		}
++		if networkArgs.KuasarNetwork != "" {
++			networkArgs.Close()
++			networkArgs.Files = nil
++		}
+ 	}
+ 
+ 	fdParkingSocket, waitFDParking := s.startFDParking(conf, spec, linkFiles)
+@@ -3591,6 +3609,12 @@ func (s *Sandbox) DrainDentryCache(cid, path string) error {
+ 	return s.call(sentryapi.ContMgrDrainDentryCache, &args, nil)
+ }
+ 
++// ConfigureKuasarNetwork assigns the IPv4 identity after device acquisition.
++func (s *Sandbox) ConfigureKuasarNetwork(cid, setting string) error {
++	req := sentryapi.KuasarNetworkOpts{CID: cid, Setting: setting}
++	return s.call(sentryapi.ContMgrKuasarNetwork, &req, nil)
++}
++
+ // MountKuasarRoot sends capabilities only. The Sentry owns the VFS path,
+ // image interpretation, overlay construction and lifetime of the mount.
+ func (s *Sandbox) MountKuasarRoot(cid string, files []*os.File) error {
