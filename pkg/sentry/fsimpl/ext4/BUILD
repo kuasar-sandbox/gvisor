@@ -97,6 +97,7 @@ go_test(
         "ext4_test.go",
         "mount_ro_test.go",
         "overlay_test.go",
+        "owner_test.go",
     ],
     embed = [":ext4"],
     deps = [

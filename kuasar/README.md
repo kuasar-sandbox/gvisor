@@ -33,12 +33,37 @@ identifier per session and reconnect the original session on restore.
 
 After runtime readiness and ping, call
 `runsc [global flags] kuasar-mount --lower-fd=3 --upper-fd=4 ID`.
-Pass only a read-only EROFS lower and a distinct read-write ext4 upper as
+Pass a read-only EROFS lower and a distinct read-write ext4 upper as
 inherited descriptors. The trusted launcher must authorize the backing
 generation and exact ranges, enforce single-writer ownership and keep the
 byte service available. Sentry verifies the modes, lengths, and distinct
 device/inode pairs, then interprets the filesystems and constructs the
 overlay at `/sysroot`. No host mount of workload content is needed.
+
+The optional `--kuasar-disks` list describes up to eight static data disks,
+in boot order. Each entry is a lowercase hex-encoded disk name followed by
+either a writable ext4 FD or a read-only EROFS FD and a writable ext4 FD.
+Use distinct handles, including for the checkpoint directory and TAP.
+The trusted bundle must provide the corresponding directories under
+`/sysdisks`. Only the runtime chooses where to expose each disk to a workload.
+
+For example, attach a single ext4 disk named `a` and an overlay named `b`.
+The root and disk `b` both have newly formatted ext4 uppers.
+
+```sh
+runsc "$@" kuasar-mount --lower-fd=3 --upper-fd=4 \
+  --kuasar-disks=61:5,62:6:7 --kuasar-fresh=5 ID
+```
+
+This mounts the two data filesystems at `/sysdisks/disk-0` and
+`/sysdisks/disk-1`. The cold-only decimal mask selects freshly formatted
+overlay uppers. Bit 0 selects the root and bit N+1 selects data disk N.
+Set a bit only for a new, private image formatted by the launcher for this
+attempt. Sentry creates `upperdir` and `workdir` there and fails on existing
+entries. Leave the bit clear for a supplied image with an existing
+`upperdir`. A single ext4 data disk exposes its own filesystem root and
+cannot take an initialization bit. On failure discard fresh images from this
+attempt. The mount operation detaches any filesystems already connected.
 
 Drain operations and stop the relay before using the
 [retained-memory transaction](../experimental/kuasar/README.md#retained-memory-transaction).
@@ -52,7 +77,11 @@ The private directory descriptor names the checkpoint byte service. Keep the
 same trusted Bundle and compatible OCI spec. Only single-container local restore
 is supported. The disk handles travel in a dedicated SCM_RIGHTS payload.
 Neither application pass-fd slots nor saved host paths are used for binding.
-A missing pair, changed disk length or mismatched build fails recovery.
+For the two-disk example, pass `--kuasar-disks=61:6,62:7:8` on restore
+with the checkpoint directory at FD 5. Omit `--kuasar-fresh`. Disk names,
+order, filesystem types and image lengths must match the checkpoint.
+The supervisor must also match the build and authorize each backing image.
+Lengths alone cannot distinguish two different generations of equal size.
 
 ## One TAP per sandbox
 
@@ -86,7 +115,8 @@ ambiguous launch. Pending configuration cannot be checkpointed.
 Checkpoint metadata binds the interface name, address and prefix, MAC,
 gateway and MTU. At restore authorize and attach a fresh queue with the same
 guest identity. The following example assumes inherited disk FDs 3 and 4,
-checkpoint directory FD 5 and TAP FD 6.
+checkpoint directory FD 5 and TAP FD 6, without data disks. If data disks
+are present, allocate a separate TAP FD after their handles.
 
 ```sh
 runsc "$@" restore --detach --direct-io=off --background=true \
