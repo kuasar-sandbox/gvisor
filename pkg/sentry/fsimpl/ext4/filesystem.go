@@ -41,10 +41,12 @@ func (d *deferredDrops) release() {
 	}
 }
 
-// Linux's inode_init_owner() setgid inheritance rules.
+// Use the caller's filesystem IDs as in Linux inode_init_owner. Overlayfs
+// preserves the mounter's effective IDs and overrides fsuid and fsgid for
+// each creation. A setgid parent still supplies the new inode's group.
 func initOwnerAndMode(parent *inode, creds *auth.Credentials, mode uint16, isDir bool) (uid, gid uint32, outMode uint16) {
-	uid = uint32(creds.EffectiveKUID)
-	gid = uint32(creds.EffectiveKGID)
+	uid = uint32(creds.FilesystemKUID)
+	gid = uint32(creds.FilesystemKGID)
 	outMode = mode
 
 	parent.mu.Lock()

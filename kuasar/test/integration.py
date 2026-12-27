@@ -126,7 +126,7 @@ def capture():
 
 def restore(lo,up,dirfd):
     args=["restore","--detach","--direct-io=off","--background=true","--image-path="+"/proc/self/fd/"+str(dirfd)]
-    for pair,error in [((),"both image handles"),((lo,),"both image handles"),
+    for pair,error in [((),"both image handles"),((lo,),"distinct non-stdio"),
                        ((up,lo),"incompatible access"),((lo,up),None)]:
         flags=["--kuasar-"+key+"-fd="+str(raw) for key,raw in zip(("lower","upper"),pair)]
         p=sp.run(opts+args+flags+[alias],capture_output=error is not None,pass_fds=pair+(dirfd,),timeout=12)
@@ -146,10 +146,10 @@ try:
     assert early.returncode and b"no such file or directory" in early.stderr
     with open("lower.raw","rb") as lower,open("upper.raw","r+b") as upper:
         lo,up=lower.fileno(),upper.fileno()
-        attach([lo],"two image FDs")
+        attach([lo],"requires 2 FDs")
         attach([up,lo],"incompatible access")
         with open("lower.raw","r+b") as same:
-            attach([lo,same.fileno()],"distinct")
+            attach([lo,same.fileno()],"aliased backing file")
         attach([lo,up])
         attach([lo,up],"fresh root container")
     time.sleep(.09)
