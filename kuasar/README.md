@@ -40,6 +40,15 @@ byte service available. Sentry verifies the modes, lengths, and distinct
 device/inode pairs, then interprets the filesystems and constructs the
 overlay at `/sysroot`. No host mount of workload content is needed.
 
+For a pre-populated writable ext4 root, use
+`kuasar-mount --kuasar-root-ext4 --upper-fd=3 ID` and
+`restore --kuasar-root-ext4 --kuasar-upper-fd=3 --image-path=/proc/self/fd/4`
+with the usual restore options. Omit the lower descriptor. Use a private
+writable instance of a supported clean, non-journaled filesystem with
+the necessary userspace. A blank ext4 image cannot boot a workload.
+The fresh bit for the root is invalid in this mode. The checkpoint stores
+the ext4 role and byte length separately from the overlay layout.
+
 The optional `--kuasar-disks` list describes up to eight static data disks,
 in boot order. Each entry is a lowercase hex-encoded disk name followed by
 either a writable ext4 FD or a read-only EROFS FD and a writable ext4 FD.

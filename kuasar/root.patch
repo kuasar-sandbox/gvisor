@@ -1,0 +1,318 @@
+diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
+index d2a8376..6e6a178 100644
+--- a/runsc/boot/controller.go
++++ b/runsc/boot/controller.go
+@@ -485,7 +485,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
+ 	// entries. Accept a single local checkpoint with a matching layout.
+ 	saved, marked := cm.restorer.metadata[kuasarRootKey]
+ 	enabled := cm.l.root.spec.Annotations[sentryapi.KuasarRootAnnotation] == "v1"
+-	if marked != o.HaveKuasarRoot || marked != enabled || (!marked && len(o.KuasarDisks) != 0) {
++	if marked != o.HaveKuasarRoot || marked != enabled || (!marked && !o.KuasarDisks.Empty()) {
+ 		return fmt.Errorf("Kuasar restore requires matching metadata, v1 annotation and both image handles")
+ 	}
+ 	if marked {
+diff --git a/runsc/boot/kuasar_layout.go b/runsc/boot/kuasar_layout.go
+index f662d52..49dc330 100644
+--- a/runsc/boot/kuasar_layout.go
++++ b/runsc/boot/kuasar_layout.go
+@@ -21,9 +21,12 @@ type kuasarMount struct {
+ // kuasarMounts defines a single FD order and fixed trusted destinations for
+ // cold attachment, checkpoint layout validation and restore resource IDs.
+ func kuasarMounts(disks sentryapi.KuasarDisks) []kuasarMount {
+-	mounts := []kuasarMount{{destination: "/sysroot", overlay: true}}
++	mounts := []kuasarMount{{destination: "/sysroot", overlay: !disks.RootExt4}}
+ 	next := 2
+-	for i, d := range disks {
++	if disks.RootExt4 {
++		next = 1
++	}
++	for i, d := range disks.Data {
+ 		mounts = append(mounts, kuasarMount{destination: fmt.Sprintf("/sysdisks/disk-%d", i), first: next, overlay: d.Overlay})
+ 		next++
+ 		if d.Overlay {
+@@ -45,7 +48,7 @@ func kuasarDiskLayout(images []*fd.FD, disks sentryapi.KuasarDisks, fresh uint)
+ 	var layout strings.Builder
+ 	for i, m := range kuasarMounts(disks) {
+ 		if i != 0 {
+-			fmt.Fprintf(&layout, ";%s:", disks[i-1].Name)
++			fmt.Fprintf(&layout, ";%s:", disks.Data[i-1].Name)
+ 		}
+ 		last := m.first
+ 		if m.overlay {
+diff --git a/runsc/boot/kuasar_layout_test.go b/runsc/boot/kuasar_layout_test.go
+index 763b412..7dd4936 100644
+--- a/runsc/boot/kuasar_layout_test.go
++++ b/runsc/boot/kuasar_layout_test.go
+@@ -47,14 +47,29 @@ func TestKuasarLayout(t *testing.T) {
+ 		}
+ 		return kuasarDiskLayout(images, ds, fresh)
+ 	}
+-	if got, err := layout(nil, 0, lo, up); got != "erofs:4096,ext4:8192" || err != nil {
++	if got, err := layout(sentryapi.KuasarDisks{}, 0, lo, up); got != "erofs:4096,ext4:8192" || err != nil {
+ 		t.Fatal(got, err)
+ 	}
+ 	for _, p := range [][2]*os.File{{up, lo}, {lo, alias}, {lo, empty}, {lo, appendOnly}, {lo, lo}} {
+-		if _, err := layout(nil, 0, p[0], p[1]); err == nil {
++		if _, err := layout(sentryapi.KuasarDisks{}, 0, p[0], p[1]); err == nil {
+ 			t.Fatalf("accepted invalid %v, %v", p[0], p[1])
+ 		}
+ 	}
++	single := sentryapi.KuasarDisks{RootExt4: true}
++	if got, err := layout(single, 0, up); err != nil || got != "ext4:8192" {
++		t.Fatal(got, err)
++	}
++	for _, files := range [][]*os.File{nil, {lo}, {empty}, {appendOnly}, {lo, up}} {
++		if _, err := layout(single, 0, files...); err == nil {
++			t.Fatalf("invalid ext4 root accepted: %v", files)
++		}
++	}
++	if _, err := layout(single, 1, up); err == nil {
++		t.Fatal("fresh bit accepted for single root")
++	}
++	if _, err := layout(sentryapi.KuasarDisks{}, 0, up); err == nil {
++		t.Fatal("missing lower silently accepted")
++	}
+ 	data := makeFile("data", 12288)
+ 	dataLower, err := os.Open(makeFile("data-lower", 4096).Name())
+ 	if err != nil {
+@@ -72,7 +87,11 @@ func TestKuasarLayout(t *testing.T) {
+ 			t.Fatal(got, err)
+ 		}
+ 	}
+-	ds[0].Name, ds[1].Name = ds[1].Name, ds[0].Name
++	single.Data = ds.Data
++	if got, err := layout(single, 4, up, data, dataLower, dataUpper); err != nil || got != "ext4:8192;61:ext4:12288;62:erofs:4096,ext4:16384" {
++		t.Fatal(got, err)
++	}
++	ds.Data[0].Name, ds.Data[1].Name = ds.Data[1].Name, ds.Data[0].Name
+ 	if got, err := layout(ds, 0, lo, up, data, dataLower, dataUpper); err != nil || got == want {
+ 		t.Fatal(got, err)
+ 	}
+diff --git a/runsc/boot/sentryapi/kuasar_disks.go b/runsc/boot/sentryapi/kuasar_disks.go
+index 6d72257..1f89f67 100644
+--- a/runsc/boot/sentryapi/kuasar_disks.go
++++ b/runsc/boot/sentryapi/kuasar_disks.go
+@@ -18,20 +18,32 @@ type KuasarDisk struct {
+ 	Overlay bool
+ }
+ 
+-// KuasarDisks is ordered like boot.disks. The two root FDs always precede it.
+-type KuasarDisks []KuasarDisk
++// KuasarDisks starts with an explicit root role. The default retains the
++// two-FD overlay. Data disks follow in boot.disks order.
++type KuasarDisks struct {
++	RootExt4 bool
++	Data     []KuasarDisk
++}
++
++func (ds KuasarDisks) Empty() bool { return !ds.RootExt4 && len(ds.Data) == 0 }
+ 
+ const maxKuasarDisks = 8
+ 
+ // Validate is called on both sides of the RPC. Fresh is an initialization
+ // hint, never part of a checkpoint. Bit zero denotes the root.
+ func (ds KuasarDisks) Validate(n int, fresh uint) error {
+-	if len(ds) > maxKuasarDisks || fresh>>(len(ds)+1) != 0 {
++	if len(ds.Data) > maxKuasarDisks || fresh>>(len(ds.Data)+1) != 0 {
+ 		return fmt.Errorf("invalid Kuasar disk count or initialization mask")
+ 	}
+ 	seen := make(map[string]bool)
+ 	want := 2
+-	for i, d := range ds {
++	if ds.RootExt4 {
++		if fresh&1 != 0 {
++			return fmt.Errorf("cannot initialize overlay directories on ext4 root")
++		}
++		want = 1
++	}
++	for i, d := range ds.Data {
+ 		b, err := hex.DecodeString(d.Name)
+ 		if err != nil || len(b) == 0 || hex.EncodeToString(b) != d.Name || seen[d.Name] {
+ 			return fmt.Errorf("invalid or duplicate Kuasar disk identity at %d", i)
+@@ -54,30 +66,30 @@ func (ds KuasarDisks) Validate(n int, fresh uint) error {
+ // Only the shape, names and ordered SCM_RIGHTS payload cross the RPC.
+ func ParseKuasarDisks(arg string) (KuasarDisks, []int, error) {
+ 	if arg == "" {
+-		return nil, nil, nil
++		return KuasarDisks{}, nil, nil
+ 	}
+ 	entries := strings.SplitN(arg, ",", maxKuasarDisks+1)
+ 	if len(entries) > maxKuasarDisks {
+-		return nil, nil, fmt.Errorf("too many Kuasar disks")
++		return KuasarDisks{}, nil, fmt.Errorf("too many Kuasar disks")
+ 	}
+ 	var ds KuasarDisks
+ 	var fds []int
+ 	for i, v := range entries {
+ 		p := strings.SplitN(v, ":", 4)
+ 		if len(p) != 2 && len(p) != 3 {
+-			return nil, nil, fmt.Errorf("invalid Kuasar disk %d", i)
++			return KuasarDisks{}, nil, fmt.Errorf("invalid Kuasar disk %d", i)
+ 		}
+-		ds = append(ds, KuasarDisk{Name: p[0], Overlay: len(p) == 3})
++		ds.Data = append(ds.Data, KuasarDisk{Name: p[0], Overlay: len(p) == 3})
+ 		for _, s := range p[1:] {
+ 			n, err := strconv.Atoi(s)
+ 			if err != nil || n < 3 || strconv.Itoa(n) != s {
+-				return nil, nil, fmt.Errorf("invalid Kuasar disk %d descriptor", i)
++				return KuasarDisks{}, nil, fmt.Errorf("invalid Kuasar disk %d descriptor", i)
+ 			}
+ 			fds = append(fds, n)
+ 		}
+ 	}
+ 	if err := ds.Validate(2+len(fds), 0); err != nil {
+-		return nil, nil, err
++		return KuasarDisks{}, nil, err
+ 	}
+ 	return ds, fds, nil
+ }
+diff --git a/runsc/cmd/kuasar_mount.go b/runsc/cmd/kuasar_mount.go
+index 0917742..ca108aa 100644
+--- a/runsc/cmd/kuasar_mount.go
++++ b/runsc/cmd/kuasar_mount.go
+@@ -21,6 +21,7 @@ import (
+ // KuasarMount passes private byte sources to a running Runtime Bundle.
+ type KuasarMount struct {
+ 	lower, upper int
++	rootExt4     bool
+ 	disks        string
+ 	fresh        uint
+ }
+@@ -28,9 +29,10 @@ type KuasarMount struct {
+ func (*KuasarMount) Name() string     { return "kuasar-mount" }
+ func (*KuasarMount) Synopsis() string { return "attach a Kuasar root inside the Sentry" }
+ func (*KuasarMount) Usage() string {
+-	return "kuasar-mount --lower-fd=N --upper-fd=M [--kuasar-disks=LIST] [--kuasar-fresh=MASK] <container id>\n"
++	return "kuasar-mount (--lower-fd=N | --kuasar-root-ext4) --upper-fd=M [--kuasar-disks=LIST] [--kuasar-fresh=MASK] <container id>\n"
+ }
+ func (m *KuasarMount) SetFlags(f *flag.FlagSet) {
++	f.BoolVar(&m.rootExt4, "kuasar-root-ext4", false, "use only a writable ext4 FD for the root")
+ 	f.StringVar(&m.disks, "kuasar-disks", "", "ordered Kuasar data disk descriptors")
+ 	f.UintVar(&m.fresh, "kuasar-fresh", 0, "fresh overlay initialization mask")
+ 	f.IntVar(&m.lower, "lower-fd", -1, "authorized read-only EROFS image FD")
+@@ -50,23 +52,31 @@ func (*KuasarMount) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *sp
+ 	}
+ 	return c.ID, c.Spec, nil
+ }
+-func kuasarFiles(lower, upper, tap int, disks string, fresh uint) ([]*os.File, sentryapi.KuasarDisks, error) {
++func kuasarFiles(lower, upper, tap int, disks string, fresh uint, rootExt4 bool) ([]*os.File, sentryapi.KuasarDisks, error) {
+ 	ds, data, err := sentryapi.ParseKuasarDisks(disks)
+ 	if err != nil {
+-		return nil, nil, err
++		return nil, sentryapi.KuasarDisks{}, err
+ 	}
+-	fds := append([]int{lower, upper}, data...)
++	ds.RootExt4 = rootExt4
++	root := []int{lower, upper}
++	if rootExt4 {
++		if lower != -1 {
++			return nil, sentryapi.KuasarDisks{}, fmt.Errorf("ext4 root must omit the lower FD")
++		}
++		root = root[1:]
++	}
++	fds := append(root, data...)
+ 	if err := ds.Validate(len(fds), fresh); err != nil {
+-		return nil, nil, err
++		return nil, sentryapi.KuasarDisks{}, err
+ 	}
+ 	seen := map[int]bool{tap: true}
+ 	for _, n := range fds {
+ 		if n < 3 || seen[n] {
+-			return nil, nil, fmt.Errorf("Kuasar requires distinct non-stdio image descriptors")
++			return nil, sentryapi.KuasarDisks{}, fmt.Errorf("Kuasar requires distinct non-stdio image descriptors")
+ 		}
+ 		seen[n] = true
+ 		if _, err := unix.FcntlInt(uintptr(n), unix.F_GETFD, 0); err != nil {
+-			return nil, nil, fmt.Errorf("invalid Kuasar image descriptor %d: %w", n, err)
++			return nil, sentryapi.KuasarDisks{}, fmt.Errorf("invalid Kuasar image descriptor %d: %w", n, err)
+ 		}
+ 		unix.CloseOnExec(n)
+ 	}
+@@ -78,7 +88,7 @@ func kuasarFiles(lower, upper, tap int, disks string, fresh uint) ([]*os.File, s
+ }
+ 
+ func (m *KuasarMount) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+-	files, disks, err := kuasarFiles(m.lower, m.upper, -1, m.disks, m.fresh)
++	files, disks, err := kuasarFiles(m.lower, m.upper, -1, m.disks, m.fresh, m.rootExt4)
+ 	if err != nil {
+ 		return util.Errorf("Kuasar mount: %v", err)
+ 	}
+diff --git a/runsc/cmd/restore.go b/runsc/cmd/restore.go
+index 3f51df7..c5884cf 100644
+--- a/runsc/cmd/restore.go
++++ b/runsc/cmd/restore.go
+@@ -42,6 +42,7 @@ type Restore struct {
+ 
+ 	containerLoader
+ 	kuasarLower, kuasarUpper int
++	kuasarRootExt4           bool
+ 	kuasarDisks              string
+ 
+ 	// imagePath is the path to the saved container image
+@@ -86,6 +87,7 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
+ 	r.net.flags(f)
+ 	f.BoolVar(&r.kuasarReconfigureNetwork, "kuasar-reconfigure-network", false, "allow a compatible change of Kuasar IPv4 settings during restore")
+ 	f.StringVar(&r.kuasarDisks, "kuasar-disks", "", "ordered Kuasar data disk descriptors")
++	f.BoolVar(&r.kuasarRootExt4, "kuasar-root-ext4", false, "use only a writable ext4 FD for the root")
+ 	f.IntVar(&r.kuasarLower, "kuasar-lower-fd", -1, "authorized read-only EROFS image FD")
+ 	f.IntVar(&r.kuasarUpper, "kuasar-upper-fd", -1, "authorized writable ext4 image FD")
+ 	f.StringVar(&r.imagePath, "image-path", "", "directory path to saved container image")
+@@ -154,7 +156,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 		r.directIO = sandbox.DirectIOOn
+ 	}
+ 
+-	networkArgs, netErr := r.net.args(conf, true, len(r.passFDs) != 0 || r.noRootContainer || r.net.fd == r.kuasarLower || r.net.fd == r.kuasarUpper || r.kuasarLower < 3 || r.kuasarUpper < 3)
++	networkArgs, netErr := r.net.args(conf, true, len(r.passFDs) != 0 || r.noRootContainer || r.net.fd == r.kuasarLower || r.net.fd == r.kuasarUpper || (!r.kuasarRootExt4 && r.kuasarLower < 3) || r.kuasarUpper < 3)
+ 	if netErr != nil {
+ 		return util.Errorf("Kuasar restore network: %v", netErr)
+ 	}
+@@ -166,12 +168,12 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 	}
+ 	var images []*os.File
+ 	var disks sentryapi.KuasarDisks
+-	if r.kuasarLower != -1 || r.kuasarUpper != -1 || r.kuasarDisks != "" {
++	if r.kuasarRootExt4 || r.kuasarLower != -1 || r.kuasarUpper != -1 || r.kuasarDisks != "" {
+ 		if len(r.passFDs) != 0 || r.noRootContainer {
+ 			return util.Errorf("Kuasar restore requires a private root without pass-fd")
+ 		}
+ 		var imageErr error
+-		images, disks, imageErr = kuasarFiles(r.kuasarLower, r.kuasarUpper, r.net.fd, r.kuasarDisks, 0)
++		images, disks, imageErr = kuasarFiles(r.kuasarLower, r.kuasarUpper, r.net.fd, r.kuasarDisks, 0, r.kuasarRootExt4)
+ 		if imageErr != nil {
+ 			return util.Errorf("Kuasar restore: %v", imageErr)
+ 		}
+diff --git a/runsc/container/container.go b/runsc/container/container.go
+index d9a0d34..70523ab 100644
+--- a/runsc/container/container.go
++++ b/runsc/container/container.go
+@@ -610,7 +610,7 @@ func (c *Container) restoreAppCPULimit() error {
+ // Restore takes a container and replaces its kernel and file system
+ // to restore a container from its state file.
+ func (c *Container) Restore(conf *config.Config, imagePath string, directIO sandbox.DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+-	return c.RestoreWithKuasarRoot(conf, imagePath, directIO, background, networkArgs, nil, nil)
++	return c.RestoreWithKuasarRoot(conf, imagePath, directIO, background, networkArgs, nil, sentryapi.KuasarDisks{})
+ }
+ 
+ // RestoreWithKuasarRoot also donates private root and data disk handles.
+diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index 89e9a46..021110b 100644
+--- a/runsc/sandbox/sandbox.go
++++ b/runsc/sandbox/sandbox.go
+@@ -697,7 +697,7 @@ func (d DirectIO) String() string {
+ 
+ // Restore sends the restore call for a container in the sandbox.
+ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+-	return s.RestoreWithKuasarRoot(conf, spec, cid, imagePath, directIO, background, networkArgs, nil, nil)
++	return s.RestoreWithKuasarRoot(conf, spec, cid, imagePath, directIO, background, networkArgs, nil, sentryapi.KuasarDisks{})
+ }
+ 
+ // RestoreWithKuasarRoot also donates private root and data disk handles.
+@@ -798,7 +798,7 @@ func (s *Sandbox) RestoreWithKuasarRoot(conf *config.Config, spec *specs.Spec, c
+ 	}
+ 
+ 	// The caller keeps ownership of the descriptors until this RPC returns.
+-	if len(images) != 0 || len(disks) != 0 {
++	if len(images) != 0 || !disks.Empty() {
+ 		if err := disks.Validate(len(images), 0); err != nil {
+ 			return err
+ 		}
