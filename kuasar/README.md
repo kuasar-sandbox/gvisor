@@ -130,6 +130,17 @@ releases it. On restore, listeners and loopback connections survive, while
 applications need to reconnect external TCP streams. The checkpoint cannot
 authorize host resources.
 
+For a single restore with a new IPv4 address, prefix, gateway or MTU,
+pass `--kuasar-reconfigure-network` with the destination `--kuasar-net`
+and queue. Keep the MAC and device topology unchanged. Omission retains
+strict matching. A change of address also checks deserialized bindings
+before installing NICs and restoring sockets. Wildcard TCP and UDP and
+loopback bindings can survive. Concrete non-loopback local bindings
+and unrecognized endpoint types fail closed. Retry from the original
+checkpoint with a clean target. The next checkpoint records the new
+identity. This flag grants no access to the host port and changes no
+resolver files. See [the scope and tests](https://github.com/kuasar-sandbox/sandboxer/issues/620).
+
 ## Integration test
 
 Use an isolated disposable Linux amd64 host with user namespaces and

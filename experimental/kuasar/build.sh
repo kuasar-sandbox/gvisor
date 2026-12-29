@@ -54,6 +54,7 @@ if [[ $target == executor ]]; then
     git apply --no-index "$fork/kuasar/executor.patch"
     git apply --no-index "$fork/kuasar/network.patch"
     git apply --no-index "$fork/kuasar/multidisk.patch"
+    git apply --no-index "$fork/kuasar/reconfigure.patch"
     cp "$fork/pkg/sentry/fsimpl/ext4/owner_test.go" pkg/sentry/fsimpl/ext4/
     CGO_ENABLED=0 go test -buildvcs=false -mod=readonly -trimpath ./pkg/sentry/fsimpl/ext4
     CGO_ENABLED=0 go test -buildvcs=false -mod=readonly -trimpath "$fork/kuasar/test/network/config_test.go"
