@@ -92,6 +92,30 @@ order, filesystem types and image lengths must match the checkpoint.
 The supervisor must also match the build and authorize each backing image.
 Lengths alone cannot distinguish two different generations of equal size.
 
+## Late-bound data disks
+
+[Sandboxer #625](https://github.com/kuasar-sandbox/sandboxer/issues/625)
+uses the same ordered data disk list. An empty slot is
+`<hex-name>:s:<capacity>` (zero permits a variable size). It consumes a
+logical ordinal and no descriptor. For a bound slot append
+`:<hex-binding-id>:<size>:<fd>`. All sizes are bytes. Hex fields encode
+the original bytes in lowercase. Slots accept one writable ext4 image.
+
+The trusted outer init registers each projection with a private
+`kuasar-slot` mount and seals registration before starting the workload.
+The supervisor can then run
+`kuasar-mount --kuasar-slot=<ordinal>:<hex-name>:<hex-binding-id>:<size>:<fd> ID`.
+The zero-based ordinal counts data disks, including empty slots and overlays.
+Retry the same binding with its original backing on an uncertain reply.
+Delivery leaves ext4 unopened until first use. The Sentry mounts the image
+once under its private disk parent and projects each target on demand.
+
+On local restore supply the exact slot layout and all bound descriptors.
+The saved VFS retains projections and ext4 consumes the descriptors for
+already mounted disks. The loader retains the remaining bound descriptors
+until first use. Keep runsc, its helpers, the Runtime Bundle and Sandboxer
+together. Regenerate memory snapshots after changing the executor build.
+
 ## One TAP per sandbox
 
 The executor implements the Sentry side of
