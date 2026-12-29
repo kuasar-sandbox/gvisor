@@ -1,0 +1,225 @@
+diff --git a/pkg/tcpip/stack/stack.go b/pkg/tcpip/stack/stack.go
+index 605eb1e..1968d5c 100644
+--- a/pkg/tcpip/stack/stack.go
++++ b/pkg/tcpip/stack/stack.go
+@@ -2438,6 +2438,29 @@ func (s *Stack) ReplaceConfig(st *Stack) {
+ 	}
+ }
+ 
++// KuasarCanReaddress checks the root stack between state loading and NIC
++// creation. Never widen a saved bind. Unknown transports cannot opt in.
++// The stack is still paused; no endpoint has been restored or resumed.
++func (s *Stack) KuasarCanReaddress() bool {
++	s.mu.RLock()
++	endpoints := append([]RestoredEndpoint(nil), s.restoredEndpoints...)
++	s.mu.RUnlock()
++	for _, ep := range endpoints {
++		checked, ok := ep.(interface{ KuasarRestoreInfo() TransportEndpointInfo })
++		if !ok {
++			return false
++		}
++		info := checked.KuasarRestoreInfo()
++		for _, addr := range [...]netip.Addr{info.BindAddr, info.ID.Local.Addr()} {
++			addr = addr.Unmap()
++			if addr.IsValid() && !addr.IsUnspecified() && !addr.IsLoopback() {
++				return false
++			}
++		}
++	}
++	return true
++}
++
+ // Restore restarts the stack after a restore. This must be called after the
+ // entire system has been restored.
+ func (s *Stack) Restore() {
+diff --git a/pkg/tcpip/transport/tcp/endpoint_state.go b/pkg/tcpip/transport/tcp/endpoint_state.go
+index c9b1195..f66ee63 100644
+--- a/pkg/tcpip/transport/tcp/endpoint_state.go
++++ b/pkg/tcpip/transport/tcp/endpoint_state.go
+@@ -144,6 +144,17 @@ func (e *Endpoint) afterLoad(ctx context.Context) {
+ 	e.stack.RegisterRestoredEndpoint(e)
+ }
+ 
++// KuasarRestoreInfo reads the saved binding while the stack is paused.
++// Avoid LockUser, which could dispatch queued segments before Restore.
++func (e *Endpoint) KuasarRestoreInfo() stack.TransportEndpointInfo {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if EndpointState(e.origEndpointState).closed() || e.terminateAtRestore {
++		return stack.TransportEndpointInfo{}
++	}
++	return e.TransportEndpointInfo
++}
++
+ // Close the endpoint during restore if terminateAtRestore was set for the endpoint.
+ func (e *Endpoint) closeEndpointAtRestore() {
+ 	e.mu.Lock()
+diff --git a/pkg/tcpip/transport/udp/endpoint_state.go b/pkg/tcpip/transport/udp/endpoint_state.go
+index d71e773..9bab237 100644
+--- a/pkg/tcpip/transport/udp/endpoint_state.go
++++ b/pkg/tcpip/transport/udp/endpoint_state.go
+@@ -35,6 +35,12 @@ func (e *endpoint) beforeSave() {
+ 	e.stack.RegisterResumableEndpoint(e)
+ }
+ 
++// KuasarRestoreInfo reads the saved binding, including a connected UDP
++// socket's selected local address. Its live route does not exist until Resume.
++func (e *endpoint) KuasarRestoreInfo() stack.TransportEndpointInfo {
++	return e.net.Info()
++}
++
+ // Restore implements stack.RestoredEndpoint.Restore.
+ //
+ // +checklocksexclude:e.rcvMu
+diff --git a/runsc/boot/loader.go b/runsc/boot/loader.go
+index eed43d6..2c34fde 100644
+--- a/runsc/boot/loader.go
++++ b/runsc/boot/loader.go
+@@ -386,6 +386,10 @@ type Loader struct {
+ 	// +checklocks:mu
+ 	networkArgs *sentryapi.CreateLinksAndRoutesArgs
+ 
++	// Check the deserialized endpoints before installing a new IPv4 address.
++	// +checklocks:mu
++	kuasarCheckBindings bool
++
+ 	// parkedFDs accumulates host FDs to send to the FD parking sidecar before
+ 	// seccomp filters are installed.
+ 	parkedFDs parkedFDs
+@@ -1082,6 +1086,12 @@ func (l *Loader) StartControlServer() {
+ //
+ // +checklocks:l.mu
+ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
++	if l.kuasarCheckBindings {
++		eps, ok := s.(*netstack.Stack)
++		if !ok || !eps.Stack.KuasarCanReaddress() {
++			return fmt.Errorf("Kuasar network change incompatible with saved socket bindings")
++		}
++	}
+ 	if h, ok := s.(*hostinet.Stack); ok {
+ 		if l.hostinetPortRange != nil {
+ 			h.SetHostConfig(l.hostinetNetDevFile, l.hostinetNetSNMPFile, *l.hostinetPortRange)
+diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
+index 8584fb9..c7ad8f1 100644
+--- a/runsc/boot/restore.go
++++ b/runsc/boot/restore.go
+@@ -382,9 +382,26 @@ func (r *restoreMounts) String() string {
+ const kuasarRootKey = "kuasar_root_v1"
+ const kuasarNetworkKey = "kuasar_network_v1"
+ 
++func (l *Loader) kuasarRestoreNetwork(saved string) error {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	target, err := l.kuasarLogicalNetworkLocked()
++	if err != nil {
++		return err
++	}
++	allow := l.networkArgs != nil && l.networkArgs.IsRestore && l.networkArgs.KuasarReconfigure
++	l.kuasarCheckBindings, err = sentryapi.KuasarNetworkChange(saved, target, allow)
++	return err
++}
++
+ func (l *Loader) kuasarLogicalNetwork() (string, error) {
+ 	l.mu.Lock()
+ 	defer l.mu.Unlock()
++	return l.kuasarLogicalNetworkLocked()
++}
++
++// +checklocks:l.mu
++func (l *Loader) kuasarLogicalNetworkLocked() (string, error) {
+ 	if l.networkArgs != nil {
+ 		if l.networkArgs.KuasarNetwork != "" && l.networkArgs.PauseExternalNetworking {
+ 			return "", fmt.Errorf("Kuasar network still pending")
+@@ -405,8 +422,8 @@ func (r *restorer) restore(l *Loader) error {
+ 	if l.root.conf.Network != config.NetworkSandbox && l.root.conf.Network != config.NetworkNone && l.root.conf.Network != config.NetworkHost {
+ 		return fmt.Errorf("checkpoint not supported when using %s networking", l.root.conf.Network)
+ 	}
+-	if current, err := l.kuasarLogicalNetwork(); err != nil || r.metadata[kuasarNetworkKey] != current {
+-		return fmt.Errorf("Kuasar network identity mismatch")
++	if err := l.kuasarRestoreNetwork(r.metadata[kuasarNetworkKey]); err != nil {
++		return err
+ 	}
+ 	// Checkpoints without the network key predate hostinet support.
+ 	savedNetwork, ok := r.metadata[networkKey]
+diff --git a/runsc/boot/sentryapi/kuasar_network.go b/runsc/boot/sentryapi/kuasar_network.go
+index 3ab3c18..1e66ed8 100644
+--- a/runsc/boot/sentryapi/kuasar_network.go
++++ b/runsc/boot/sentryapi/kuasar_network.go
+@@ -72,3 +72,32 @@ func ParseKuasarNetwork(setting string, allowPending bool) (*CreateLinksAndRoute
+ 	args.KuasarNetwork = fmt.Sprintf("%s,%v,%s,%v,%d", link.Name, ip, mac, gw, mtu)
+ 	return args, nil
+ }
++
++// KuasarNetworkChange validates both canonical identities. Only the IPv4
++// settings can change; return true if sockets need a pre-restore binding check.
++func KuasarNetworkChange(saved, target string, allow bool) (bool, error) {
++	if saved == target {
++		return false, nil
++	}
++	mismatch := fmt.Errorf("Kuasar network identity mismatch")
++	if !allow {
++		return false, mismatch
++	}
++	parse := func(key string) (FDBasedLink, bool) {
++		_, rest, _ := strings.Cut(key, ",")
++		args, err := ParseKuasarNetwork(rest, false)
++		if err != nil || args.KuasarNetwork != key {
++			return FDBasedLink{}, false
++		}
++		return args.FDBasedLinks[0], true
++	}
++	oldLink, ok := parse(saved)
++	if !ok {
++		return false, mismatch
++	}
++	newLink, ok := parse(target)
++	if !ok || oldLink.LinkAddress.String() != newLink.LinkAddress.String() {
++		return false, mismatch
++	}
++	return oldLink.Addresses[0].Addr() != newLink.Addresses[0].Addr(), nil
++}
+diff --git a/runsc/boot/sentryapi/network.go b/runsc/boot/sentryapi/network.go
+index 7927988..404cf85 100644
+--- a/runsc/boot/sentryapi/network.go
++++ b/runsc/boot/sentryapi/network.go
+@@ -192,6 +192,8 @@ type CreateLinksAndRoutesArgs struct {
+ 	IsRestore bool
+ 	// KuasarNetwork is the logical identity only, excluding any host attachment.
+ 	KuasarNetwork string
++	// KuasarReconfigure requests a one-time L3 change on restore.
++	KuasarReconfigure bool
+ }
+ 
+ // NetworkInitPluginStack initializes third-party network stack.
+diff --git a/runsc/cmd/restore.go b/runsc/cmd/restore.go
+index d46fd66..3f51df7 100644
+--- a/runsc/cmd/restore.go
++++ b/runsc/cmd/restore.go
+@@ -37,7 +37,8 @@ import (
+ type Restore struct {
+ 	// Restore flags are a super-set of those for Create.
+ 	Create
+-	net kuasarNet
++	net                      kuasarNet
++	kuasarReconfigureNetwork bool
+ 
+ 	containerLoader
+ 	kuasarLower, kuasarUpper int
+@@ -83,6 +84,7 @@ func (*Restore) Usage() string {
+ func (r *Restore) SetFlags(f *flag.FlagSet) {
+ 	r.Create.SetFlags(f)
+ 	r.net.flags(f)
++	f.BoolVar(&r.kuasarReconfigureNetwork, "kuasar-reconfigure-network", false, "allow a compatible change of Kuasar IPv4 settings during restore")
+ 	f.StringVar(&r.kuasarDisks, "kuasar-disks", "", "ordered Kuasar data disk descriptors")
+ 	f.IntVar(&r.kuasarLower, "kuasar-lower-fd", -1, "authorized read-only EROFS image FD")
+ 	f.IntVar(&r.kuasarUpper, "kuasar-upper-fd", -1, "authorized writable ext4 image FD")
+@@ -158,6 +160,9 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 	}
+ 	if networkArgs != nil {
+ 		defer networkArgs.Close()
++		networkArgs.KuasarReconfigure = r.kuasarReconfigureNetwork
++	} else if r.kuasarReconfigureNetwork {
++		return util.Errorf("Kuasar network reconfiguration requires a TAP")
+ 	}
+ 	var images []*os.File
+ 	var disks sentryapi.KuasarDisks

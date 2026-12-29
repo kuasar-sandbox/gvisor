@@ -4,8 +4,10 @@
 package main
 
 import (
+	"net/netip"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 )
 
@@ -65,5 +67,73 @@ func TestRejectNetwork(t *testing.T) {
 		if _, err := sentryapi.ParseKuasarNetwork(v, false); err == nil {
 			t.Errorf("accepted invalid restore network %q", v)
 		}
+	}
+}
+
+func TestKuasarNetworkChange(t *testing.T) {
+	const source = "eth0,192.0.2.2/30," + mac + ",192.0.2.1,1400"
+	const moved = "eth0,198.51.100.2/32," + mac + ",198.51.100.1,1380"
+	for _, tc := range []struct {
+		saved, target          string
+		enabled, check, accept bool
+	}{
+		{"", "", false, false, true},
+		{source, source, false, false, true},
+		{source, moved, false, false, false},
+		{source, moved, true, true, true},
+		{moved, moved, false, false, true},
+		{moved, source, false, false, false},
+		{source, "eth0,192.0.2.2/32," + mac + ",192.0.2.4,1300", true, false, true},
+		{source, "eth0,198.51.100.2/32,02:00:00:00:00:17,198.51.100.1,1380", true, false, false},
+		{source, "eth1,198.51.100.2/32," + mac + ",198.51.100.1,1380", true, false, false},
+		{"", moved, true, false, false},
+		{source, "", true, false, false},
+		{mac, moved, true, false, false},
+		{"eth0,192.0.2.2/30," + mac + ",192.0.2.1,01400", moved, true, false, false},
+	} {
+		check, err := sentryapi.KuasarNetworkChange(tc.saved, tc.target, tc.enabled)
+		if (err == nil) != tc.accept || check != tc.check {
+			t.Errorf("%+v: check=%t, err=%v", tc, check, err)
+		}
+	}
+}
+
+type unknownEndpoint struct{}
+
+func (unknownEndpoint) Restore(*stack.Stack) { panic("endpoint resumed during preflight") }
+
+type savedEndpoint struct {
+	unknownEndpoint
+	info stack.TransportEndpointInfo
+}
+
+func (e savedEndpoint) KuasarRestoreInfo() stack.TransportEndpointInfo { return e.info }
+
+func TestKuasarSavedBindings(t *testing.T) {
+	var s stack.Stack
+	for _, raw := range []string{"0.0.0.0", "::", "127.0.0.1", "::1", "::ffff:127.0.0.1"} {
+		addr := netip.MustParseAddr(raw)
+		s.RegisterRestoredEndpoint(savedEndpoint{info: stack.TransportEndpointInfo{BindAddr: addr}})
+	}
+	if !s.KuasarCanReaddress() {
+		t.Fatal("rejected wildcard or loopback binding")
+	}
+	for _, raw := range []string{"192.0.2.2", "::ffff:192.0.2.2", "2001:db8::1"} {
+		addr := netip.MustParseAddr(raw)
+		for _, info := range []stack.TransportEndpointInfo{
+			{BindAddr: addr},
+			{ID: stack.TransportEndpointID{Local: netip.AddrPortFrom(addr, 8080)}},
+		} {
+			var s stack.Stack
+			s.RegisterRestoredEndpoint(savedEndpoint{})
+			s.RegisterRestoredEndpoint(savedEndpoint{info: info})
+			if s.KuasarCanReaddress() {
+				t.Error("allowed incompatible binding", info)
+			}
+		}
+	}
+	s.RegisterRestoredEndpoint(unknownEndpoint{})
+	if s.KuasarCanReaddress() {
+		t.Fatal("allowed unknown transport")
 	}
 }
