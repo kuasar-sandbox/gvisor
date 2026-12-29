@@ -1,0 +1,1630 @@
+diff --git a/pkg/sentry/syscalls/linux/sys_mount.go b/pkg/sentry/syscalls/linux/sys_mount.go
+index 7d43f8f..a1473a2 100644
+--- a/pkg/sentry/syscalls/linux/sys_mount.go
++++ b/pkg/sentry/syscalls/linux/sys_mount.go
+@@ -15,6 +15,9 @@
+ package linux
+ 
+ import (
++	"path"
++	"strings"
++
+ 	"gvisor.dev/gvisor/pkg/abi/linux"
+ 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+ 	"gvisor.dev/gvisor/pkg/hostarch"
+@@ -144,6 +147,21 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
+ 	if err != nil {
+ 		return 0, nil, err
+ 	}
++	if fsType == "kuasar-slot" {
++		// Check the root PID namespace as well as TGID: a nested init
++		// must not register triggers. Any thread of the outer init may
++		// perform the launch protocol.
++		if t.PIDNamespace() != t.Kernel().RootPIDNamespace() || t.ThreadGroup().ID() != 1 {
++			return 0, nil, linuxerr.EPERM
++		}
++		name := targetPath.String()
++		if source != "sandbox-disk" || flags != linux.MS_NOSUID|linux.MS_NODEV ||
++			name != path.Clean(name) || (data == "seal" && name != "/sysroot") ||
++			(data != "seal" && !strings.HasPrefix(name, "/sysroot/")) {
++			return 0, nil, linuxerr.EINVAL
++		}
++		return 0, nil, t.Kernel().VFS().MountKuasarSlot(t, creds, &target.pop, data)
++	}
+ 	_, err = t.Kernel().VFS().MountAt(t, creds, source, &target.pop, fsType, &opts)
+ 	return 0, nil, err
+ }
+diff --git a/pkg/sentry/syscalls/linux/sys_stat.go b/pkg/sentry/syscalls/linux/sys_stat.go
+index 7e1d863..831a7a0 100644
+--- a/pkg/sentry/syscalls/linux/sys_stat.go
++++ b/pkg/sentry/syscalls/linux/sys_stat.go
+@@ -50,15 +50,13 @@ func Newfstatat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
+ }
+ 
+ func fstatat(t *kernel.Task, dirfd int32, pathAddr, statAddr hostarch.Addr, flags int32) error {
+-	// TODO(b/270247637): gVisor does not yet support automount, so
+-	// AT_NO_AUTOMOUNT flag is a no-op.
+-	flags &= ^linux.AT_NO_AUTOMOUNT
+-	if flags&^(linux.AT_EMPTY_PATH|linux.AT_SYMLINK_NOFOLLOW) != 0 {
++	if flags&^(linux.AT_NO_AUTOMOUNT|linux.AT_EMPTY_PATH|linux.AT_SYMLINK_NOFOLLOW) != 0 {
+ 		return linuxerr.EINVAL
+ 	}
+ 
+ 	opts := vfs.StatOptions{
+-		Mask: linux.STATX_BASIC_STATS,
++		NoAutomount: flags&linux.AT_NO_AUTOMOUNT != 0,
++		Mask:        linux.STATX_BASIC_STATS,
+ 	}
+ 
+ 	path, err := copyInPath(t, pathAddr)
+@@ -156,11 +154,7 @@ func Statx(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
+ 	mask := args[3].Uint()
+ 	statxAddr := args[4].Pointer()
+ 
+-	// TODO(b/270247637): gVisor does not yet support automount, so
+-	// AT_NO_AUTOMOUNT flag is a no-op.
+-	flags &= ^linux.AT_NO_AUTOMOUNT
+-
+-	if flags&^(linux.AT_EMPTY_PATH|linux.AT_SYMLINK_NOFOLLOW|linux.AT_STATX_SYNC_TYPE) != 0 {
++	if flags&^(linux.AT_NO_AUTOMOUNT|linux.AT_EMPTY_PATH|linux.AT_SYMLINK_NOFOLLOW|linux.AT_STATX_SYNC_TYPE) != 0 {
+ 		return 0, nil, linuxerr.EINVAL
+ 	}
+ 	// Make sure that only one sync type option is set.
+@@ -173,8 +167,9 @@ func Statx(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
+ 	}
+ 
+ 	opts := vfs.StatOptions{
+-		Mask: mask,
+-		Sync: uint32(flags & linux.AT_STATX_SYNC_TYPE),
++		NoAutomount: flags&linux.AT_NO_AUTOMOUNT != 0,
++		Mask:        mask,
++		Sync:        uint32(flags & linux.AT_STATX_SYNC_TYPE),
+ 	}
+ 
+ 	path, err := copyInPath(t, pathAddr)
+diff --git a/pkg/sentry/vfs/filesystem.go b/pkg/sentry/vfs/filesystem.go
+index b339541..c033990 100644
+--- a/pkg/sentry/vfs/filesystem.go
++++ b/pkg/sentry/vfs/filesystem.go
+@@ -61,6 +61,10 @@ type Filesystem struct {
+ 	// LandlockCheckingFilesystemImpl, or 0 otherwise. It is immutable.
+ 	landlockCheckedOps LandlockOps `state:"nosave"`
+ 
++	// kuasarSlot is set before connecting a trigger's private tmpfs.
++	// It remains immutable and is shared by all namespace clones.
++	kuasarSlot *kuasarSlot
++
+ 	// impl is the FilesystemImpl associated with this Filesystem. impl is
+ 	// immutable. This should be the last field in Filesystem.
+ 	impl FilesystemImpl
+diff --git a/pkg/sentry/vfs/kuasar_slot.go b/pkg/sentry/vfs/kuasar_slot.go
+new file mode 100644
+index 0000000..3f2681f
+--- /dev/null
++++ b/pkg/sentry/vfs/kuasar_slot.go
+@@ -0,0 +1,230 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package vfs
++
++import (
++	"encoding/hex"
++	"path"
++	"strings"
++
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/fspath"
++	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
++)
++
++// Each trigger has its own tmpfs. Namespace clones share the filesystem
++// (hence this descriptor) but have distinct Mounts. target pins the original
++// mount, where projections must be installed to reach all followers.
++//
++// +stateify savable
++type kuasarSlot struct {
++	target  VirtualDentry
++	disk    int
++	subpath string
++}
++
++// KuasarSlotLock serializes binding, assembly and projection for one data
++// disk. The returned function releases the lock. Acquire before mountMu and
++// filesystem locks. Never hold this across a kernel pause.
++func (vf *VirtualFilesystem) KuasarSlotLock(disk int) func() {
++	mu := &vf.kuasarSlotMu[disk]
++	mu.Lock()
++	return mu.Unlock
++}
++
++func (vf *VirtualFilesystem) releaseKuasarSlots(ctx context.Context) {
++	for _, s := range vf.kuasarSlots {
++		s.target.DecRef(ctx)
++	}
++	for _, vd := range vf.KuasarSlotDisks {
++		if vd.Ok() {
++			vd.DecRef(ctx)
++		}
++	}
++	if vf.KuasarSlotParent.Ok() {
++		vf.KuasarSlotParent.DecRef(ctx)
++	}
++}
++
++func parseKuasarSlot(data string) (int, string, error) {
++	// One decimal digit, a colon, and the canonical hex encoding of a
++	// relative path. An empty path selects the disk root.
++	if len(data) < 2 || data[0] < '0' || data[0] > '7' || data[1] != ':' {
++		return 0, "", linuxerr.EINVAL
++	}
++	b, err := hex.DecodeString(data[2:])
++	sub := string(b)
++	if err != nil || hex.EncodeToString(b) != data[2:] || strings.ContainsRune(sub, 0) ||
++		(sub != "" && (sub == "." || sub == ".." || strings.HasPrefix(sub, "../") || path.IsAbs(sub) || path.Clean(sub) != sub)) {
++		return 0, "", linuxerr.EINVAL
++	}
++	return int(data[0] - '0'), sub, nil
++}
++
++// MountKuasarSlot installs a read-only placeholder or ends registration.
++// Only the trusted initial thread group may call this, before launching any
++// workload. The runtime has already selected which ordinals are slots.
++func (vf *VirtualFilesystem) MountKuasarSlot(ctx context.Context, creds *auth.Credentials, target *PathOperation, data string) error {
++	vf.kuasarRegisterMu.Lock()
++	defer vf.kuasarRegisterMu.Unlock()
++	if vf.KuasarSlotMask == 0 || !vf.KuasarSlotParent.Ok() || vf.KuasarSlotOpen == nil || vf.kuasarSlotsSealed.Load() {
++		return linuxerr.EPERM
++	}
++	if data == "seal" {
++		vf.kuasarSlotsSealed.Store(true)
++		return nil
++	}
++	disk, sub, err := parseKuasarSlot(data)
++	if err != nil {
++		return err
++	}
++	if vf.KuasarSlotMask&(1<<disk) == 0 {
++		return linuxerr.EPERM
++	}
++	op := *target
++	op.ResolveFlags |= linux.RESOLVE_NO_SYMLINKS
++	point, err := vf.GetDentryAt(ctx, creds, &op, &GetDentryOptions{CheckSearchable: true})
++	if err != nil {
++		return err
++	}
++	defer point.DecRef(ctx)
++	mnt, err := vf.MountDisconnected(ctx, creds, "sandbox-disk", "tmpfs", &MountOptions{
++		Flags:    MountFlags{NoDev: true, NoSUID: true},
++		ReadOnly: true, Locked: true, lockReadOnly: true,
++		GetFilesystemOptions: GetFilesystemOptions{InternalMount: true, Data: "mode=0555"},
++	})
++	if err != nil {
++		return err
++	}
++	defer mnt.DecRef(ctx)
++	slot := &kuasarSlot{target: MakeVirtualDentry(mnt, mnt.root), disk: disk, subpath: sub}
++	mnt.fs.kuasarSlot = slot
++	if err := vf.attachKuasarMount(ctx, mnt, point); err != nil {
++		return err
++	}
++	slot.target.IncRef()
++	vf.kuasarSlots = append(vf.kuasarSlots, slot)
++	return nil
++}
++
++// attachKuasarMount is like ConnectMountAt for a pinned mount point. Never
++// follow a new mount stacked on the selected directory. Propagation uses
++// the normal peer and follower machinery.
++func (vf *VirtualFilesystem) attachKuasarMount(ctx context.Context, mnt *Mount, target VirtualDentry) error {
++	vf.lockMounts()
++	defer vf.unlockMounts(ctx)
++	target.IncRef()
++	mp, err := vf.lockMountpoint(target)
++	if err != nil {
++		return err
++	}
++	if mp != target || mp.mount.neverConnected() || mp.mount.ns != vf.KuasarSlotParent.mount.ns || mp.dentry == mnt.root {
++		mp.dentry.mu.Unlock()
++		vf.delayDecRef(mp)
++		return linuxerr.EBUSY
++	}
++	return vf.attachTreeLocked(ctx, mnt, mp, false)
++}
++
++// kuasarDirectory walks one component at a time. Even a prepopulated disk
++// must not redirect a projection through a symlink or another mount. Each
++// mkdir is relative to the last pinned directory and runs as the outer owner.
++func (vf *VirtualFilesystem) kuasarDirectory(ctx context.Context, creds *auth.Credentials, root VirtualDentry, subpath string) (VirtualDentry, error) {
++	cur := root
++	cur.IncRef()
++	for it := fspath.Parse(subpath).Begin; it.Ok(); it = it.Next() {
++		op := &PathOperation{
++			Root: root, Start: cur, Path: fspath.Parse(it.String()),
++			ResolveFlags: linux.RESOLVE_NO_SYMLINKS | linux.RESOLVE_NO_XDEV,
++		}
++		opts := &GetDentryOptions{CheckSearchable: true}
++		next, err := vf.GetDentryAt(ctx, creds, op, opts)
++		if err == linuxerr.ENOENT {
++			if err = vf.MkdirAt(ctx, creds, op, &MkdirOptions{Mode: 0755}); err == nil || err == linuxerr.EEXIST {
++				next, err = vf.GetDentryAt(ctx, creds, op, opts)
++			}
++		}
++		cur.DecRef(ctx)
++		if err != nil {
++			return VirtualDentry{}, err
++		}
++		cur = next
++	}
++	return cur, nil
++}
++
++func (vf *VirtualFilesystem) projectKuasarSlot(ctx context.Context, s *kuasarSlot) error {
++	// A caller in a detached/private clone may be missing an existing
++	// projection. Never stack a second one in the original namespace.
++	if old := vf.getMountAt(ctx, s.target.mount, s.target.dentry); old != nil {
++		old.DecRef(ctx)
++		return linuxerr.EIO
++	}
++	vf.lockMounts()
++	ns := s.target.mount.ns
++	ok := ns != nil && !s.target.mount.umounted && ns.TryIncRef()
++	vf.unlockMounts(ctx)
++	if !ok {
++		return linuxerr.EIO
++	}
++	defer ns.DecRef(ctx)
++	creds := auth.NewRootCredentials(ns.Owner)
++	ctx = auth.ContextWithCredentials(WithMountNamespace(ctx, ns), creds)
++	if !vf.KuasarSlotDisks[s.disk].Ok() {
++		if vf.KuasarSlotOpen == nil {
++			return linuxerr.EIO
++		}
++		if err := vf.KuasarSlotOpen(ctx, vf, s.disk); err != nil {
++			return err
++		}
++	}
++	disk := vf.KuasarSlotDisks[s.disk]
++	if !disk.Ok() {
++		return linuxerr.EIO
++	}
++	source, err := vf.kuasarDirectory(ctx, creds, disk, s.subpath)
++	if err != nil {
++		return err
++	}
++	defer source.DecRef(ctx)
++	opts := source.mount.Options()
++	opts.Flags.NoDev = true
++	opts.Flags.NoSUID = true
++	opts.Locked = true
++	mnt := vf.NewDisconnectedMount(source.mount.fs, source.dentry, &opts)
++	defer mnt.DecRef(ctx)
++	return vf.attachKuasarMount(ctx, mnt, s.target)
++}
++
++func (vf *VirtualFilesystem) followKuasarSlot(ctx context.Context, rp *ResolvingPath, s *kuasarSlot, noAuto bool) error {
++	// A terminal AT_NO_AUTOMOUNT joins an in-flight lookup. Only an idle
++	// trigger may be reported without assembling or projecting a disk.
++	defer vf.KuasarSlotLock(s.disk)()
++	m := vf.getMountAt(ctx, rp.mount, rp.start)
++	if m == nil {
++		if noAuto && rp.Done() {
++			return nil
++		}
++		if !vf.kuasarSlotsSealed.Load() {
++			return linuxerr.EIO
++		}
++		if err := vf.projectKuasarSlot(ctx, s); err != nil {
++			return err
++		}
++		m = vf.getMountAt(ctx, rp.mount, rp.start)
++		if m == nil {
++			// The selected namespace didn't receive propagation.
++			return linuxerr.EIO
++		}
++	}
++	// The triggering component was consumed by ResolvingPath.handleError.
++	// Borrow m.root from m without consuming another path component.
++	rp.decRefStartAndMount(ctx)
++	rp.mount = m
++	rp.start = m.root
++	rp.flags = rp.flags&^rpflagsHaveStartRef | rpflagsHaveMountRef
++	return nil
++}
+diff --git a/pkg/sentry/vfs/kuasar_slot_internal_test.go b/pkg/sentry/vfs/kuasar_slot_internal_test.go
+new file mode 100644
+index 0000000..85f7287
+--- /dev/null
++++ b/pkg/sentry/vfs/kuasar_slot_internal_test.go
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package vfs
++
++import (
++	"bytes"
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/refs"
++	"gvisor.dev/gvisor/pkg/state"
++)
++
++// KuasarTestNSRefs supplies the default namespace references for clone tests.
++type KuasarTestNSRefs struct{}
++
++func (KuasarTestNSRefs) GetNamespaceInode(ctx context.Context, ns Namespace) refs.TryRefCounter {
++	r := &namespaceDefaultRefs{destroy: ns.Destroy}
++	r.InitRefs()
++	return r
++}
++
++func TestKuasarSlotEncoding(t *testing.T) {
++	for _, data := range []string{"", "0", "1:a", "8:", "00:", "-1:", "a:", "0:GG", "0:AF", "0:00", "0:2f61", "0:2e", "0:2e2e", "0:2e2e2f61", "0:612f2e2e2f62", "0:612f2f62", "0:612f"} {
++		if _, _, err := parseKuasarSlot(data); err == nil {
++			t.Errorf("invalid data accepted: %q", data)
++		}
++	}
++	if i, sub, err := parseKuasarSlot("7:612f62"); err != nil || i != 7 || sub != "a/b" {
++		t.Fatalf("nested path decoded as (%d,%q,%v)", i, sub, err)
++	}
++	if i, sub, err := parseKuasarSlot("0:"); err != nil || i != 0 || sub != "" {
++		t.Fatalf("root decoded as (%d,%q,%v)", i, sub, err)
++	}
++}
++
++func TestKuasarSlotState(t *testing.T) {
++	ctx := context.Background()
++	var vf VirtualFilesystem
++	if err := vf.Init(ctx); err != nil {
++		t.Fatal(err)
++	}
++	defer vf.Release(ctx)
++	vf.KuasarSlotMask = 1 << 7
++	vf.KuasarSlotParent = vf.NewAnonVirtualDentry("parent")
++	vf.KuasarSlotOpen = func(context.Context, *VirtualFilesystem, int) error { return nil }
++	trigger := &kuasarSlot{target: vf.NewAnonVirtualDentry("trigger"), disk: 7, subpath: "data/input"}
++	trigger.target.mount.fs.kuasarSlot = trigger
++	vf.kuasarSlots = []*kuasarSlot{trigger}
++	vf.kuasarSlotsSealed.Store(true)
++	for _, assembled := range []bool{false, true} {
++		if assembled {
++			vf.KuasarSlotDisks[7] = vf.NewAnonVirtualDentry("disk")
++		}
++		var b bytes.Buffer
++		if _, err := state.Save(ctx, &b, &vf); err != nil {
++			t.Fatal(err)
++		}
++		var restored VirtualFilesystem
++		if _, err := state.Load(ctx, &b, &restored); err != nil {
++			t.Fatal(err)
++		}
++		if !restored.kuasarSlotsSealed.Load() || restored.KuasarSlotMask != 1<<7 || !restored.KuasarSlotParent.Ok() ||
++			restored.KuasarSlotDisks[7].Ok() != assembled || restored.KuasarSlotOpen != nil || len(restored.kuasarSlots) != 1 {
++			t.Fatalf("incorrect slot state, assembled=%v", assembled)
++		}
++		slot := restored.kuasarSlots[0]
++		if slot.disk != 7 || slot.subpath != "data/input" || !slot.target.Ok() || slot.target.mount.fs.kuasarSlot != slot {
++			t.Fatal("trigger identity not restored")
++		}
++		restored.Release(ctx)
++	}
++}
+diff --git a/pkg/sentry/vfs/kuasar_slot_test.go b/pkg/sentry/vfs/kuasar_slot_test.go
+new file mode 100644
+index 0000000..71392f9
+--- /dev/null
++++ b/pkg/sentry/vfs/kuasar_slot_test.go
+@@ -0,0 +1,262 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package vfs_test
++
++import (
++	"bytes"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/fspath"
++	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
++	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
++	"gvisor.dev/gvisor/pkg/sentry/ktime"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
++	"gvisor.dev/gvisor/pkg/sentry/vfs"
++)
++
++func TestKuasarSlotTrigger(t *testing.T) {
++	var vf vfs.VirtualFilesystem
++	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
++	ctx := auth.ContextWithCredentials(context.Background(), creds)
++	ctx = context.WithValue(ctx, ktime.CtxRealtimeClock, &ktime.SyntheticClock{})
++	ctx = context.WithValue(ctx, pgalloc.CtxMemoryFile, &pgalloc.MemoryFile{})
++	if err := vf.Init(ctx); err != nil {
++		t.Fatal(err)
++	}
++	defer vf.Release(ctx)
++	vf.MustRegisterFilesystemType(tmpfs.Name, &tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
++	ns, err := vf.NewMountNamespace(ctx, creds, "", tmpfs.Name, &vfs.MountOptions{}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ns.DecRef(ctx)
++	root := ns.Root(ctx)
++	defer root.DecRef(ctx)
++	ctx = vfs.WithRoot(vfs.WithMountNamespace(ctx, ns), root)
++	path := func(where vfs.VirtualDentry, name string) *vfs.PathOperation {
++		return &vfs.PathOperation{Root: where, Start: where, Path: fspath.Parse(name)}
++	}
++	mkdir := func(c context.Context, where vfs.VirtualDentry, name string) error {
++		return vf.MkdirAt(c, creds, path(where, name), &vfs.MkdirOptions{Mode: 0755})
++	}
++	lookup := func(c context.Context, where vfs.VirtualDentry, name string) error {
++		vd, err := vf.GetDentryAt(c, creds, path(where, name), &vfs.GetDentryOptions{})
++		if err == nil {
++			vd.DecRef(c)
++		}
++		return err
++	}
++	for _, name := range []string{"sysdisks", "sysdisks/disk-1", "sysdisks/disk-7", "incoming", "results", "other", "unsafe", "late"} {
++		if err := mkdir(ctx, root, name); err != nil {
++			t.Fatal(name, err)
++		}
++	}
++	mount := func(name, data string) error { return vf.MountKuasarSlot(ctx, creds, path(root, name), data) }
++	if err := mount("late", "1:"); err != linuxerr.EPERM {
++		t.Fatal("undeclared VFS", err)
++	}
++	vf.KuasarSlotMask = (1 << 1) | (1 << 7)
++	vf.KuasarSlotParent, err = vf.GetDentryAt(ctx, creds, path(root, "sysdisks"), &vfs.GetDentryOptions{CheckSearchable: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	bound := false
++	var opened [8]int
++	ready, proceed := make(chan struct{}), make(chan struct{})
++	vf.KuasarSlotOpen = func(c context.Context, v *vfs.VirtualFilesystem, i int) error {
++		if !bound {
++			return linuxerr.EIO
++		}
++		opened[i]++
++		if i == 1 && opened[i] == 1 {
++			close(ready)
++			<-proceed
++		}
++		m, err := v.MountAt(c, creds, "", path(v.KuasarSlotParent, fmt.Sprintf("disk-%d", i)), tmpfs.Name, &vfs.MountOptions{})
++		if err != nil {
++			return err
++		}
++		vd := vfs.MakeVirtualDentry(m, m.Root())
++		vd.IncRef()
++		v.KuasarSlotDisks[i] = vd
++		if i == 1 {
++			return v.SymlinkAt(c, creds, path(vd, "redirect"), "a/b")
++		}
++		return nil
++	}
++	if err := mount("late", "0:"); err != linuxerr.EPERM {
++		t.Fatal("undeclared ordinal", err)
++	}
++	for name, data := range map[string]string{"incoming": "1:612f62", "results": "1:6f7574", "other": "7:", "unsafe": "1:72656469726563742f78"} {
++		if err := mount(name, data); err != nil {
++			t.Fatal(name, err)
++		}
++	}
++	if err := lookup(ctx, root, "incoming"); err != linuxerr.EIO {
++		t.Fatal("before seal", err)
++	}
++	if err := mount("", "seal"); err != nil {
++		t.Fatal(err)
++	}
++	if err := mount("late", "1:"); err != linuxerr.EPERM {
++		t.Fatal("late registration", err)
++	}
++
++	clone := func() (context.Context, vfs.VirtualDentry, func()) {
++		from, cwd := ns.Root(ctx), ns.Root(ctx)
++		child, e := vf.CloneMountNamespace(ctx, creds.UserNamespace, ns, &from, &cwd, vfs.KuasarTestNSRefs{})
++		if e != nil {
++			t.Fatal(e)
++		}
++		return vfs.WithRoot(vfs.WithMountNamespace(ctx, child), from), from, func() {
++			from.DecRef(ctx)
++			cwd.DecRef(ctx)
++			child.DecRef(ctx)
++		}
++	}
++	detached, detachedRoot, cleanupDetached := clone()
++	defer cleanupDetached()
++	if err := vf.SetMountPropagation(root.Mount(), linux.MS_SHARED, true); err != nil {
++		t.Fatal(err)
++	}
++	cc, from, cleanup := clone()
++	defer cleanup()
++	for _, flag := range []uint32{linux.MS_SLAVE, linux.MS_SHARED} {
++		if err := vf.SetMountPropagation(from.Mount(), flag, true); err != nil {
++			t.Fatal(err)
++		}
++	}
++	probe := func(name string) (linux.Statx, error) {
++		return vf.StatAt(cc, creds, path(from, name), &vfs.StatOptions{Mask: linux.STATX_MNT_ID | linux.STATX_MODE, NoAutomount: true})
++	}
++	mountinfo := func() string {
++		var b bytes.Buffer
++		if err := vf.GenerateProcMountInfo(cc, from, &b); err != nil {
++			t.Fatal(err)
++		}
++		return b.String()
++	}
++	trigger, err := probe("incoming")
++	if err != nil || trigger.Attributes&linux.STATX_ATTR_AUTOMOUNT == 0 {
++		t.Fatal("idle stat", err, trigger)
++	}
++	if _, err := probe("incoming/sub"); err != linuxerr.EIO {
++		t.Fatal("nonterminal stat", err)
++	}
++	if err := lookup(ctx, root, "results"); err != linuxerr.EIO {
++		t.Fatal("empty", err)
++	}
++	if err := mkdir(cc, from, "incoming/forbidden"); err != linuxerr.EIO {
++		t.Fatal("empty write", err)
++	}
++	bound = true
++	before := mountinfo()
++	if !strings.Contains(before, " /incoming ro,") || opened != [8]int{} {
++		t.Fatal("mountinfo must not trigger", before, opened)
++	}
++	if _, err := probe("results"); err != nil || opened != [8]int{} {
++		t.Fatal("idle mount triggered", err, opened)
++	}
++	op := path(from, "incoming")
++	op.ResolveFlags = linux.RESOLVE_NO_XDEV
++	if _, err := vf.GetDentryAt(cc, creds, op, &vfs.GetDentryOptions{}); err != linuxerr.EXDEV || opened != [8]int{} {
++		t.Fatal("no-xdev", err, opened)
++	}
++
++	errs := make(chan error, 32)
++	go func() { errs <- mkdir(cc, from, "incoming/sub") }()
++	select {
++	case <-ready:
++	case err := <-errs:
++		t.Fatal("did not reach assembly", err)
++	case <-time.After(3 * time.Second):
++		t.Fatal("assembly timeout")
++	}
++	joined := make(chan error, 1)
++	go func() {
++		st, e := probe("incoming")
++		if e == nil && (st.MntID == trigger.MntID || st.Attributes&linux.STATX_ATTR_AUTOMOUNT != 0) {
++			e = fmt.Errorf("reported stale trigger, mnt %d", st.MntID)
++		}
++		joined <- e
++	}()
++	// A separate ordinal must make progress while the first is pending.
++	go func() { errs <- mkdir(cc, from, "other/marker") }()
++	select {
++	case err := <-errs:
++		if err != nil {
++			t.Fatal("other disk", err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("blocked independent disk")
++	}
++	select {
++	case err := <-joined:
++		t.Fatal("stat did not join pending projection", err)
++	case <-time.After(10 * time.Millisecond):
++	}
++	close(proceed)
++	if err := <-errs; err != nil {
++		t.Fatal(err)
++	}
++	if err := <-joined; err != nil {
++		t.Fatal(err)
++	}
++	if err := lookup(ctx, root, "sysdisks/disk-1/a/b/sub"); err != nil {
++		t.Fatal("deep path", err)
++	}
++	if err := lookup(ctx, root, "sysdisks/disk-7/marker"); err != nil {
++		t.Fatal("whole disk", err)
++	}
++	if err := lookup(cc, from, "incoming/forbidden"); err != linuxerr.ENOENT {
++		t.Fatal("empty write persisted", err)
++	}
++	if err := lookup(detached, detachedRoot, "incoming"); err != linuxerr.EIO {
++		t.Fatal("missing propagation", err)
++	}
++	if err := lookup(cc, from, "unsafe"); err != linuxerr.ENOTDIR && err != linuxerr.ELOOP {
++		t.Fatal("symlink projection", err)
++	}
++	if err := lookup(cc, from, "incoming/x"); err != linuxerr.ENOENT {
++		t.Fatal("redirect followed", err)
++	}
++	if err := lookup(cc, from, "incoming/../other/marker"); err != nil {
++		t.Fatal("mount parent", err)
++	}
++	if st, err := probe("results"); err != nil || st.Attributes&linux.STATX_ATTR_AUTOMOUNT == 0 {
++		t.Fatal("projected idle sibling", err)
++	}
++	for i := 0; i < 32; i++ {
++		go func() { errs <- lookup(cc, from, "results") }()
++	}
++	for i := 0; i < 32; i++ {
++		if err := <-errs; err != nil {
++			t.Fatal("racing projection", err)
++		}
++	}
++	if opened != [8]int{1: 1, 7: 1} {
++		t.Fatal("duplicate assembly", opened)
++	}
++	if err := lookup(ctx, root, "sysdisks/disk-1/out"); err != nil {
++		t.Fatal("missing sibling", err)
++	}
++	if err := lookup(cc, from, "results/sub"); err != linuxerr.ENOENT {
++		t.Fatal("leaked sibling", err)
++	}
++	after := mountinfo()
++	if strings.Count(after, " /incoming ") != 2 || strings.Count(after, " /results ") != 2 || strings.Count(after, " /unsafe ") != 1 {
++		t.Fatal(after)
++	}
++	for _, line := range strings.Split(before, "\n") {
++		if strings.Contains(line, " /incoming ") && !strings.Contains(after, line+"\n") {
++			t.Fatal("trigger mountinfo changed", line, after)
++		}
++	}
++}
+diff --git a/pkg/sentry/vfs/mount.go b/pkg/sentry/vfs/mount.go
+index cb6ae90..7d8ea7c 100644
+--- a/pkg/sentry/vfs/mount.go
++++ b/pkg/sentry/vfs/mount.go
+@@ -2264,11 +2264,19 @@ func (vfs *VirtualFilesystem) GenerateProcMountInfo(ctx context.Context, taskRoo
+ 			Root:  mntRootVD,
+ 			Start: mntRootVD,
+ 		}
+-		statx, err := vfs.StatAt(ctx, creds, pop, &StatOptions{
+-			// Linux's fs/proc_namespace.c:show_mountinfo() just reads
+-			// super_block::s_dev directly.
+-			Sync: linux.AT_STATX_DONT_SYNC,
+-		})
++		// Linux's fs/proc_namespace.c:show_mountinfo() reads s_dev
++		// directly. For a trigger read the pinned filesystem even when
++		// covered: looking it up by path can report the projected disk's
++		// device number or assemble an otherwise idle slot.
++		statOpts := StatOptions{Sync: linux.AT_STATX_DONT_SYNC}
++		var statx linux.Statx
++		if mnt.fs.kuasarSlot != nil {
++			rp := vfs.getResolvingPath(creds, pop)
++			statx, err = mnt.fs.impl.StatAt(ctx, rp, statOpts)
++			rp.Release(ctx)
++		} else {
++			statx, err = vfs.StatAt(ctx, creds, pop, &statOpts)
++		}
+ 		if err != nil {
+ 			// Well that's not good. Ignore this mount.
+ 			ctx.Warningf("VFS.GenerateProcMountInfo: failed to stat mount root: %v", err)
+diff --git a/pkg/sentry/vfs/mount_promise.go b/pkg/sentry/vfs/mount_promise.go
+index 5033ef4..909c64d 100644
+--- a/pkg/sentry/vfs/mount_promise.go
++++ b/pkg/sentry/vfs/mount_promise.go
+@@ -87,6 +87,15 @@ func (vfs *VirtualFilesystem) RegisterMountPromise(vd VirtualDentry, opts MountP
+ // Emit a SentryMountPromiseBlockEvent and wait for the mount promise to be
+ // resolved or time out.
+ func (vfs *VirtualFilesystem) maybeBlockOnMountPromise(ctx context.Context, rp *ResolvingPath) error {
++	return vfs.followAutomount(ctx, rp, false)
++}
++
++// A Kuasar trigger is local to its filesystem. Resolve it before entering
++// filesystem code or holding filesystem locks, just like a mount promise.
++func (vfs *VirtualFilesystem) followAutomount(ctx context.Context, rp *ResolvingPath, noAuto bool) error {
++	if slot := rp.mount.fs.kuasarSlot; slot != nil && rp.start == slot.target.dentry {
++		return vfs.followKuasarSlot(ctx, rp, slot, noAuto)
++	}
+ 	mp := vfs.getMountPromise(VirtualDentry{rp.mount, rp.start})
+ 	if mp == nil {
+ 		return nil
+diff --git a/pkg/sentry/vfs/options.go b/pkg/sentry/vfs/options.go
+index 9db3e42..f11ebd2 100644
+--- a/pkg/sentry/vfs/options.go
++++ b/pkg/sentry/vfs/options.go
+@@ -291,6 +291,9 @@ type StatOptions struct {
+ 	// linux.AT_STATX_SYNC_AS_STAT (which is 0, and therefore the default),
+ 	// linux.AT_STATX_SYNC_FORCE_SYNC, or linux.AT_STATX_SYNC_DONT_SYNC.
+ 	Sync uint32
++
++	// NoAutomount implements AT_NO_AUTOMOUNT for the final component.
++	NoAutomount bool
+ }
+ 
+ // UmountOptions contains options to VirtualFilesystem.UmountAt().
+diff --git a/pkg/sentry/vfs/vfs.go b/pkg/sentry/vfs/vfs.go
+index 77c5f49..65fffe1 100644
+--- a/pkg/sentry/vfs/vfs.go
++++ b/pkg/sentry/vfs/vfs.go
+@@ -175,6 +175,22 @@ type VirtualFilesystem struct {
+ 	// The low 32 bits store the number of currently in-progress renames
+ 	// VFS-wide.
+ 	renameState atomicbitops.Uint64
++
++	// The runtime pins /sysdisks once and declares data ordinals by bit.
++	// KuasarSlotOpen is reconnected after restore. Called with the ordinal's
++	// lock held in the outer mount namespace, it must publish an owned
++	// reference in KuasarSlotDisks on success. Release drops all these pins.
++	KuasarSlotMask   uint8
++	KuasarSlotParent VirtualDentry
++	KuasarSlotDisks  [8]VirtualDentry
++	KuasarSlotOpen   func(context.Context, *VirtualFilesystem, int) error `state:"nosave"`
++	kuasarSlotMu     [8]sync.Mutex                                        `state:"nosave"`
++
++	// Only the initial guest runtime registers triggers. Registration is
++	// sealed permanently before admitting the first workload.
++	kuasarRegisterMu  sync.Mutex `state:"nosave"`
++	kuasarSlots       []*kuasarSlot
++	kuasarSlotsSealed atomicbitops.Bool
+ }
+ 
+ const renameInProgressMask = 1<<32 - 1
+@@ -231,6 +247,7 @@ func (vfs *VirtualFilesystem) Init(ctx context.Context) error {
+ //
+ // Precondition: This must be called after VFS.Init() has succeeded.
+ func (vfs *VirtualFilesystem) Release(ctx context.Context) {
++	vfs.releaseKuasarSlots(ctx)
+ 	vfs.anonMount.DecRef(ctx)
+ 	for _, fst := range vfs.fsTypes {
+ 		fst.fsType.Release(ctx)
+@@ -849,11 +866,15 @@ func (vfs *VirtualFilesystem) StatAt(ctx context.Context, creds *auth.Credential
+ 	rp := vfs.getResolvingPath(creds, pop)
+ 	defer rp.Release(ctx)
+ 	for {
+-		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
++		if err := vfs.followAutomount(ctx, rp, opts.NoAutomount); err != nil {
+ 			return linux.Statx{}, err
+ 		}
+ 		stat, err := rp.mount.fs.impl.StatAt(ctx, rp, *opts)
+ 		if err == nil {
++			if rp.mount.fs.kuasarSlot != nil {
++				stat.AttributesMask |= linux.STATX_ATTR_AUTOMOUNT
++				stat.Attributes |= linux.STATX_ATTR_AUTOMOUNT
++			}
+ 			if opts.Mask&linux.STATX_MNT_ID != 0 {
+ 				stat.MntID = rp.mount.ID
+ 				stat.Mask |= linux.STATX_MNT_ID
+diff --git a/pkg/sentry/vfs/vfs_state_autogen.go b/pkg/sentry/vfs/vfs_state_autogen.go
+index a4d1949..b2384d0 100644
+--- a/pkg/sentry/vfs/vfs_state_autogen.go
++++ b/pkg/sentry/vfs/vfs_state_autogen.go
+@@ -852,6 +852,7 @@ func (fs *Filesystem) StateFields() []string {
+ 		"landlockObjects",
+ 		"landlockDetached",
+ 		"impl",
++		"kuasarSlot",
+ 	}
+ }
+ 
+@@ -866,6 +867,7 @@ func (fs *Filesystem) StateSave(stateSinkObject state.Sink) {
+ 	stateSinkObject.Save(3, &fs.landlockObjects)
+ 	stateSinkObject.SaveBool(4, &fs.landlockDetached)
+ 	stateSinkObject.Save(5, &fs.impl)
++	stateSinkObject.Save(6, &fs.kuasarSlot)
+ }
+ 
+ // +checklocksignore
+@@ -876,6 +878,7 @@ func (fs *Filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
+ 	stateSourceObject.Load(3, &fs.landlockObjects)
+ 	stateSourceObject.LoadBool(4, &fs.landlockDetached)
+ 	stateSourceObject.Load(5, &fs.impl)
++	stateSourceObject.Load(6, &fs.kuasarSlot)
+ 	stateSourceObject.AfterLoadTo(fs)
+ }
+ 
+@@ -2323,6 +2326,7 @@ func (s *StatOptions) StateFields() []string {
+ 	return []string{
+ 		"Mask",
+ 		"Sync",
++		"NoAutomount",
+ 	}
+ }
+ 
+@@ -2333,6 +2337,7 @@ func (s *StatOptions) StateSave(stateSinkObject state.Sink) {
+ 	s.beforeSave()
+ 	stateSinkObject.SaveUint32(0, &s.Mask)
+ 	stateSinkObject.SaveUint32(1, &s.Sync)
++	stateSinkObject.SaveBool(2, &s.NoAutomount)
+ }
+ 
+ func (s *StatOptions) afterLoad(context.Context) {}
+@@ -2341,6 +2346,7 @@ func (s *StatOptions) afterLoad(context.Context) {}
+ func (s *StatOptions) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+ 	stateSourceObject.LoadUint32(0, &s.Mask)
+ 	stateSourceObject.LoadUint32(1, &s.Sync)
++	stateSourceObject.LoadBool(2, &s.NoAutomount)
+ }
+ 
+ func (u *UmountOptions) StateTypeName() string {
+@@ -2627,6 +2633,37 @@ func (r *resolveAbsSymlinkError) afterLoad(context.Context) {}
+ func (r *resolveAbsSymlinkError) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+ }
+ 
++func (s *kuasarSlot) StateTypeName() string {
++	return "pkg/sentry/vfs.kuasarSlot"
++}
++
++func (s *kuasarSlot) StateFields() []string {
++	return []string{
++		"target",
++		"disk",
++		"subpath",
++	}
++}
++
++func (s *kuasarSlot) beforeSave() {}
++
++// +checklocksignore
++func (s *kuasarSlot) StateSave(stateSinkObject state.Sink) {
++	s.beforeSave()
++	stateSinkObject.Save(0, &s.target)
++	stateSinkObject.Save(1, &s.disk)
++	stateSinkObject.SaveString(2, &s.subpath)
++}
++
++func (s *kuasarSlot) afterLoad(context.Context) {}
++
++// +checklocksignore
++func (s *kuasarSlot) StateLoad(ctx context.Context, stateSourceObject state.Source) {
++	stateSourceObject.Load(0, &s.target)
++	stateSourceObject.Load(1, &s.disk)
++	stateSourceObject.LoadString(2, &s.subpath)
++}
++
+ func (vfs *VirtualFilesystem) StateTypeName() string {
+ 	return "pkg/sentry/vfs.VirtualFilesystem"
+ }
+@@ -2651,6 +2688,11 @@ func (vfs *VirtualFilesystem) StateFields() []string {
+ 		"mountPromises",
+ 		"toDecRef",
+ 		"renameState",
++		"KuasarSlotMask",
++		"KuasarSlotParent",
++		"KuasarSlotDisks",
++		"kuasarSlots",
++		"kuasarSlotsSealed",
+ 	}
+ }
+ 
+@@ -2679,6 +2721,11 @@ func (vfs *VirtualFilesystem) StateSave(stateSinkObject state.Sink) {
+ 	stateSinkObject.Save(14, &vfs.groupIDBitmap)
+ 	stateSinkObject.Save(16, &vfs.toDecRef)
+ 	stateSinkObject.Save(17, &vfs.renameState)
++	stateSinkObject.SaveUint8(18, &vfs.KuasarSlotMask)
++	stateSinkObject.Save(19, &vfs.KuasarSlotParent)
++	stateSinkObject.Save(20, &vfs.KuasarSlotDisks)
++	stateSinkObject.Save(21, &vfs.kuasarSlots)
++	stateSinkObject.Save(22, &vfs.kuasarSlotsSealed)
+ 	stateSinkObject.SaveValue(0, mountsValue)
+ 	stateSinkObject.SaveValue(15, mountPromisesValue)
+ }
+@@ -2701,6 +2748,11 @@ func (vfs *VirtualFilesystem) StateLoad(ctx context.Context, stateSourceObject s
+ 	stateSourceObject.Load(14, &vfs.groupIDBitmap)
+ 	stateSourceObject.Load(16, &vfs.toDecRef)
+ 	stateSourceObject.Load(17, &vfs.renameState)
++	stateSourceObject.LoadUint8(18, &vfs.KuasarSlotMask)
++	stateSourceObject.Load(19, &vfs.KuasarSlotParent)
++	stateSourceObject.Load(20, &vfs.KuasarSlotDisks)
++	stateSourceObject.Load(21, &vfs.kuasarSlots)
++	stateSourceObject.Load(22, &vfs.kuasarSlotsSealed)
+ 	stateSourceObject.LoadValueTo(0, (*[]*Mount)(nil), vfs)
+ 	stateSourceObject.LoadValueTo(15, (*map[VirtualDentry]*mountPromise)(nil), vfs)
+ 	stateSourceObject.AfterLoadTo(vfs)
+@@ -2897,6 +2949,7 @@ func init() {
+ 	state.RegisterNoHooks((*resolveMountRootOrJumpError)(nil))
+ 	state.RegisterNoHooks((*resolveMountPointError)(nil))
+ 	state.RegisterNoHooks((*resolveAbsSymlinkError)(nil))
++	state.RegisterNoHooks((*kuasarSlot)(nil))
+ 	state.RegisterStruct((*VirtualFilesystem)(nil))
+ 	state.RegisterNoHooks((*PathOperation)(nil))
+ 	state.RegisterNoHooks((*VirtualDentry)(nil))
+diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
+index 6e6a178..eb7f3a2 100644
+--- a/runsc/boot/controller.go
++++ b/runsc/boot/controller.go
+@@ -505,7 +505,8 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
+ 		for _, image := range images {
+ 			defer image.Close()
+ 		}
+-		layout, err := kuasarDiskLayout(images, o.KuasarDisks, 0)
++		cm.restorer.kuasarSeen = make(map[kuasarIdentity]int)
++		layout, err := checkKuasarLayout(images, o.KuasarDisks, 0, cm.restorer.kuasarSeen)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -995,6 +996,16 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error
+ 
+ 	var opts vfs.MountOptions
+ 	switch fstype {
++	case "kuasar-slot":
++		if cm.l.kuasarSlots == nil || cm.l.root.cid != args.ContainerID || (cm.l.state != started && cm.l.state != restored) ||
++			args.Destination != "/sysdisks" || args.Source != "" || len(args.Files) != 1 || !args.KuasarDisks.Empty() || args.KuasarFresh != 0 {
++			return fmt.Errorf("Kuasar: require a declared slot and one backing")
++		}
++		if !cm.kuasar.enter() {
++			return fmt.Errorf("Kuasar capture in progress")
++		}
++		defer cm.kuasar.leave()
++		return cm.l.bindKuasarSlot(args.KuasarSlot, args.Files[0])
+ 	case "kuasar-root":
+ 		if cm.l.root.spec.Annotations[sentryapi.KuasarRootAnnotation] != "v1" || !cm.l.root.spec.Root.Readonly || cm.l.root.spec.Annotations[sentryapi.RootfsPrefix+"type"] != erofs.Name {
+ 			return fmt.Errorf("Kuasar root requires a read-only EROFS Runtime Bundle and the v1 annotation")
+@@ -1016,7 +1027,8 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error
+ 		for _, image := range images {
+ 			defer image.Close()
+ 		}
+-		layout, err := kuasarDiskLayout(images, args.KuasarDisks, args.KuasarFresh)
++		seen := make(map[kuasarIdentity]int)
++		layout, err := checkKuasarLayout(images, args.KuasarDisks, args.KuasarFresh, seen)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -1032,6 +1044,9 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error
+ 		var rollback cleanup.Cleanup
+ 		defer rollback.Clean()
+ 		for i, m := range kuasarMounts(args.KuasarDisks) {
++			if m.slot {
++				continue
++			}
+ 			dest := m.destination
+ 			id := checkpoint.ResourceID{ContainerName: cm.l.root.containerName, Path: dest}
+ 			image := images[m.first]
+@@ -1062,6 +1077,9 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error
+ 				}
+ 			})
+ 		}
++		if err := cm.l.setupKuasarSlots(ctx, t.Credentials(), root, args.KuasarDisks, seen, images, nil); err != nil {
++			return err
++		}
+ 		rollback.Release()
+ 		cm.l.kuasarRoot.Store(&layout)
+ 		log.Infof("Attached Kuasar application root")
+diff --git a/runsc/boot/kuasar_layout.go b/runsc/boot/kuasar_layout.go
+index 49dc330..09eb04d 100644
+--- a/runsc/boot/kuasar_layout.go
++++ b/runsc/boot/kuasar_layout.go
+@@ -16,6 +16,7 @@ type kuasarMount struct {
+ 	destination string
+ 	first       int // First image in the private payload.
+ 	overlay     bool
++	slot        bool
+ }
+ 
+ // kuasarMounts defines a single FD order and fixed trusted destinations for
+@@ -27,7 +28,10 @@ func kuasarMounts(disks sentryapi.KuasarDisks) []kuasarMount {
+ 		next = 1
+ 	}
+ 	for i, d := range disks.Data {
+-		mounts = append(mounts, kuasarMount{destination: fmt.Sprintf("/sysdisks/disk-%d", i), first: next, overlay: d.Overlay})
++		mounts = append(mounts, kuasarMount{destination: fmt.Sprintf("/sysdisks/disk-%d", i), first: next, overlay: d.Overlay, slot: d.Slot})
++		if d.Slot && d.Binding == "" {
++			continue
++		}
+ 		next++
+ 		if d.Overlay {
+ 			next++
+@@ -40,51 +44,73 @@ func kuasarMounts(disks sentryapi.KuasarDisks) []kuasarMount {
+ // Retain the root-only v1 layout. The supervisor authorizes disk generations:
+ // record ordered identities, roles and lengths, never host inode numbers.
+ func kuasarDiskLayout(images []*fd.FD, disks sentryapi.KuasarDisks, fresh uint) (string, error) {
++	return checkKuasarLayout(images, disks, fresh, make(map[kuasarIdentity]int))
++}
++func checkKuasarLayout(images []*fd.FD, disks sentryapi.KuasarDisks, fresh uint, seen map[kuasarIdentity]int) (string, error) {
+ 	if err := disks.Validate(len(images), fresh); err != nil {
+ 		return "", err
+ 	}
+-	type identity struct{ dev, ino uint64 }
+-	seen := make(map[identity]bool)
++
+ 	var layout strings.Builder
+ 	for i, m := range kuasarMounts(disks) {
+ 		if i != 0 {
+ 			fmt.Fprintf(&layout, ";%s:", disks.Data[i-1].Name)
+ 		}
++		if m.slot {
++			d := disks.Data[i-1]
++			fmt.Fprintf(&layout, "slot:%d:%s:", d.Capacity, d.Binding)
++			if d.Binding == "" {
++				continue
++			}
++		}
+ 		last := m.first
+ 		if m.overlay {
+ 			last++
+ 		}
+ 		for j := m.first; j <= last; j++ {
+-			raw := images[j].FD()
+-			flags, err := unix.FcntlInt(uintptr(raw), unix.F_GETFL, 0)
++			id, size, err := kuasarImage(images[j], j, j < last)
+ 			if err != nil {
+ 				return "", err
+ 			}
+-			mode := unix.O_RDWR
+-			if j < last {
+-				mode = unix.O_RDONLY
+-			}
+-			if flags&unix.O_ACCMODE != mode || flags&(unix.O_APPEND|unix.O_PATH) != 0 {
+-				return "", fmt.Errorf("Kuasar image %d: incompatible access", j)
+-			}
+-			var st unix.Stat_t
+-			if err := unix.Fstat(raw, &st); err != nil {
+-				return "", err
+-			}
+-			if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size <= 0 {
+-				return "", fmt.Errorf("Kuasar image %d: require a nonempty regular byte source", j)
+-			}
+-			id := identity{st.Dev, st.Ino}
+-			if seen[id] {
++			if _, dup := seen[id]; dup {
+ 				return "", fmt.Errorf("Kuasar image %d: aliased backing file", j)
+ 			}
+-			seen[id] = true
++			if m.slot && size != disks.Data[i-1].Size {
++				return "", fmt.Errorf("slot image size mismatch at %d", i-1)
++			}
++			seen[id] = i
+ 			if j < last {
+-				fmt.Fprintf(&layout, "erofs:%d,", st.Size)
++				fmt.Fprintf(&layout, "erofs:%d,", size)
+ 			} else {
+-				fmt.Fprintf(&layout, "ext4:%d", st.Size)
++				fmt.Fprintf(&layout, "ext4:%d", size)
+ 			}
+ 		}
+ 	}
+ 	return layout.String(), nil
+ }
++
++type kuasarIdentity struct{ dev, ino uint64 }
++
++func kuasarImage(image *fd.FD, j int, lower bool) (kuasarIdentity, int64, error) {
++	raw := image.FD()
++	flags, err := unix.FcntlInt(uintptr(raw), unix.F_GETFL, 0)
++	if err != nil {
++		return kuasarIdentity{}, 0, err
++	}
++	mode := unix.O_RDWR
++	if lower {
++		mode = unix.O_RDONLY
++	}
++	if flags&unix.O_ACCMODE != mode || flags&(unix.O_APPEND|unix.O_PATH) != 0 {
++		return kuasarIdentity{}, 0, fmt.Errorf("Kuasar image %d: incompatible access", j)
++	}
++	var st unix.Stat_t
++	if err := unix.Fstat(raw, &st); err != nil {
++		return kuasarIdentity{}, 0, err
++	}
++	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size <= 0 {
++		return kuasarIdentity{}, 0, fmt.Errorf("Kuasar image %d: require a nonempty regular byte source", j)
++	}
++	return kuasarIdentity{st.Dev, st.Ino}, st.Size, nil
++
++}
+diff --git a/runsc/boot/kuasar_layout_test.go b/runsc/boot/kuasar_layout_test.go
+index 7dd4936..fa278fa 100644
+--- a/runsc/boot/kuasar_layout_test.go
++++ b/runsc/boot/kuasar_layout_test.go
+@@ -71,6 +71,31 @@ func TestKuasarLayout(t *testing.T) {
+ 		t.Fatal("missing lower silently accepted")
+ 	}
+ 	data := makeFile("data", 12288)
++	// Logical ordinals stay fixed around empty slots even though the
++	// SCM_RIGHTS payload is dense. A bound slot retains its identity.
++	mixed, ordered, err := sentryapi.ParseKuasarDisks("61:s:0,62:5,63:s:12288:6162:12288:6,64:s:4096")
++	if err != nil || len(ordered) != 2 || ordered[0] != 5 || ordered[1] != 6 {
++		t.Fatal(mixed, ordered, err)
++	}
++	mixed.RootExt4 = true
++	other := makeFile("other", 4096)
++	got, err := layout(mixed, 0, up, other, data)
++	if err != nil || got != "ext4:8192;61:slot:0::;62:ext4:4096;63:slot:12288:6162:ext4:12288;64:slot:4096::" {
++		t.Fatal(got, err)
++	}
++	if _, err := layout(mixed, 0, up, data, other); err == nil {
++		t.Fatal("slot accepted wrong size")
++	}
++	if _, err := layout(mixed, 0, up, data, data); err == nil {
++		t.Fatal("slot accepted alias")
++	}
++	if _, err := layout(mixed, 2, up, other, data); err == nil {
++		t.Fatal("fresh slot accepted")
++	}
++	mixed.Data[2].Binding = "6263"
++	if otherID, err := layout(mixed, 0, up, other, data); err != nil || otherID == got {
++		t.Fatal(otherID, err)
++	}
+ 	dataLower, err := os.Open(makeFile("data-lower", 4096).Name())
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -122,3 +147,20 @@ func TestKuasarDiskFlags(t *testing.T) {
+ 		t.Fatal(ds, err)
+ 	}
+ }
++
++func TestKuasarSlotFlags(t *testing.T) {
++	for _, arg := range []string{"61:s", "61:s:00", "61:s:1", "61:s:0:6162:4096", "61:s:0::4096:4", "61:s:0:61:0:3", "61:s:4096:61:8192:3", "61:s:0:61:4096:2", "61:s:0,61:3", "61:s:1099511631872"} {
++		if _, _, err := sentryapi.ParseKuasarDisks(arg); err == nil {
++			t.Errorf("accepted %s", arg)
++		}
++	}
++	b, n, err := sentryapi.ParseKuasarBinding("7:61:6162:4096:3")
++	if err != nil || b.Index != 7 || b.Name != "61" || b.Binding != "6162" || b.Size != 4096 || n != 3 {
++		t.Fatal(b, n, err)
++	}
++	for _, arg := range []string{"8:61:6162:4096:3", "-1:61:61:4096:3", "01:61:61:4096:3", "0:61::4096:3", "0:61:FA:4096:3", "0:61:61:-1:3", "0:61:61:1:3", "0:61:61:4096:2", "0:61:61:4096:3:4"} {
++		if _, _, err := sentryapi.ParseKuasarBinding(arg); err == nil {
++			t.Errorf("accepted %s", arg)
++		}
++	}
++}
+diff --git a/runsc/boot/kuasar_slots.go b/runsc/boot/kuasar_slots.go
+new file mode 100644
+index 0000000..c447f7d
+--- /dev/null
++++ b/runsc/boot/kuasar_slots.go
+@@ -0,0 +1,179 @@
++// Copyright 2026 The Kuasar Sandbox Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package boot
++
++import (
++	"fmt"
++	"os"
++	"strings"
++
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/fd"
++	"gvisor.dev/gvisor/pkg/fspath"
++	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
++	"gvisor.dev/gvisor/pkg/sentry/fsimpl/ext4"
++	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
++	"gvisor.dev/gvisor/pkg/sentry/vfs"
++	"gvisor.dev/gvisor/runsc/boot/sentryapi"
++)
++
++// Private byte sources live in the loader, outside the saved object graph.
++// Once opened, the filesystem owns its descriptor and restores it by key.
++type kuasarSlots struct {
++	disks []sentryapi.KuasarDisk
++	// serialized by Loader.mu on bind
++	seen map[kuasarIdentity]int
++	// serialized with first access by the corresponding VFS slot lock
++	media [8]*fd.FD
++}
++
++func (s *kuasarSlots) close() {
++	if s != nil {
++		for _, f := range s.media {
++			if f != nil {
++				f.Close()
++			}
++		}
++	}
++}
++
++func (l *Loader) slotResource(i int) checkpoint.ResourceID {
++	return checkpoint.ResourceID{ContainerName: l.root.containerName, Path: fmt.Sprintf("/sysdisks/disk-%d", i)}
++}
++
++// At restore, ext4.CompleteRestore consumes and removes its descriptor from
++// fdmap. Only bound, unopened slots should have a descriptor left over.
++func (l *Loader) setupKuasarSlots(ctx context.Context, c *auth.Credentials, root vfs.VirtualDentry, ds sentryapi.KuasarDisks, seen map[kuasarIdentity]int, images []*fd.FD, fdmap map[checkpoint.ResourceID]int) error {
++	vf := l.k.VFS()
++	var mask uint8
++	for i, d := range ds.Data {
++		if d.Slot {
++			mask |= 1 << i
++		}
++	}
++	if fdmap != nil && mask != vf.KuasarSlotMask {
++		return fmt.Errorf("Kuasar: inconsistent slot declaration")
++	}
++	if mask == 0 {
++		return nil
++	}
++	s := &kuasarSlots{disks: ds.Data, seen: seen}
++	if fdmap == nil {
++		op := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/sysdisks")}
++		parent, err := vf.GetDentryAt(ctx, c, &op, &vfs.GetDentryOptions{CheckSearchable: true})
++		if err != nil {
++			return fmt.Errorf("Kuasar slot directory: %w", err)
++		}
++		vf.KuasarSlotParent = parent
++		vf.KuasarSlotMask = mask
++	} else if !vf.KuasarSlotParent.Ok() {
++		return fmt.Errorf("Kuasar: missing slot directory")
++	}
++	mounts := kuasarMounts(ds)
++	for i, d := range ds.Data {
++		if !d.Slot {
++			continue
++		}
++		if fdmap == nil {
++			if d.Binding != "" {
++				s.media[i] = fd.New(images[mounts[i+1].first].Release())
++			}
++			continue
++		}
++		key := l.slotResource(i)
++		raw, unused := fdmap[key]
++		opened := vf.KuasarSlotDisks[i].Ok()
++		if (d.Binding != "") != (opened || unused) || (opened && unused) {
++			s.close()
++			return fmt.Errorf("Kuasar: inconsistent slot state at %d", i)
++		}
++		if unused {
++			s.media[i] = fd.New(raw)
++			delete(fdmap, key)
++		}
++	}
++	l.kuasarSlots = s
++	vf.KuasarSlotOpen = l.openKuasarSlot
++	return nil
++}
++
++// bindKuasarSlot runs under Loader.mu and the capture gate. Never replace an
++// acknowledged descriptor, even on a duplicate delivery after a lost reply.
++func (l *Loader) bindKuasarSlot(b sentryapi.KuasarBinding, file *os.File) error {
++	if err := b.Validate(); err != nil {
++		return err
++	}
++	s := l.kuasarSlots
++	if b.Index >= len(s.disks) {
++		return fmt.Errorf("undeclared Kuasar slot %d", b.Index)
++	}
++	unlock := l.k.VFS().KuasarSlotLock(b.Index)
++	defer unlock()
++	d := &s.disks[b.Index]
++	if !d.Slot || d.Name != b.Name || (d.Capacity != 0 && d.Capacity != b.Size) {
++		return fmt.Errorf("Kuasar slot declaration mismatch")
++	}
++	image, err := fd.NewFromFile(file)
++	if err != nil {
++		return err
++	}
++	defer image.Close()
++	id, size, err := kuasarImage(image, b.Index, false)
++	if err != nil {
++		return err
++	}
++	if size != b.Size {
++		return fmt.Errorf("Kuasar slot backing size mismatch")
++	}
++	if d.Binding != "" {
++		if d.Binding == b.Binding && d.Size == size && s.seen[id] == b.Index+1 {
++			return nil
++		}
++		return fmt.Errorf("Kuasar slot already bound")
++	}
++	if _, dup := s.seen[id]; dup {
++		return fmt.Errorf("aliased Kuasar slot backing")
++	}
++	parts := strings.Split(*l.kuasarRoot.Load(), ";")
++	parts[b.Index+1] = fmt.Sprintf("%s:slot:%d:%s:ext4:%d", d.Name, d.Capacity, b.Binding, size)
++	layout := strings.Join(parts, ";")
++	s.seen[id] = b.Index + 1
++	d.Binding, d.Size = b.Binding, size
++	s.media[b.Index] = fd.New(image.Release())
++	l.kuasarRoot.Store(&layout)
++	return nil
++}
++
++// Called under the VFS slot lock. The mount point is a pinned directory in
++// the outer Runtime Bundle, never a path resolved against the caller's root.
++func (l *Loader) openKuasarSlot(_ context.Context, vf *vfs.VirtualFilesystem, i int) error {
++	if vf.KuasarSlotDisks[i].Ok() {
++		return nil
++	}
++	s := l.kuasarSlots
++	image := s.media[i]
++	if image == nil {
++		return linuxerr.EIO
++	}
++	raw, err := unix.Dup(image.FD())
++	if err != nil {
++		return linuxerr.EIO
++	}
++	ctx := l.k.SupervisorContext()
++	c := auth.NewRootCredentials(l.k.RootUserNamespace())
++	op := vfs.PathOperation{Root: vf.KuasarSlotParent, Start: vf.KuasarSlotParent, Path: fspath.Parse(fmt.Sprintf("disk-%d", i))}
++	opts := vfs.MountOptions{GetFilesystemOptions: ext4MountOptions(fd.New(raw), l.slotResource(i))}
++	m, err := vf.MountAt(ctx, c, "sandbox-disk", &op, ext4.Name, &opts)
++	if err != nil {
++		return linuxerr.EIO
++	}
++	vd := vfs.MakeVirtualDentry(m, m.Root())
++	vd.IncRef()
++	vf.KuasarSlotDisks[i] = vd
++	image.Close()
++	s.media[i] = nil
++	return nil
++}
+diff --git a/runsc/boot/loader.go b/runsc/boot/loader.go
+index 1fae50a..596cbc9 100644
+--- a/runsc/boot/loader.go
++++ b/runsc/boot/loader.go
+@@ -214,7 +214,8 @@ type Loader struct {
+ 	root containerInfo
+ 
+ 	// kuasarRoot records the delayed attachment across capture and restore.
+-	kuasarRoot atomic.Pointer[string]
++	kuasarRoot  atomic.Pointer[string]
++	kuasarSlots *kuasarSlots
+ 
+ 	watchdog *watchdog.Watchdog
+ 
+@@ -1238,6 +1239,7 @@ func (l *Loader) Destroy() {
+ 	// Release all kernel resources. This is only safe after we can no longer
+ 	// save/restore.
+ 	l.k.Release()
++	l.kuasarSlots.close()
+ 
+ 	// Release any dangling tcp connections.
+ 	tcpip.ReleaseDanglingEndpoints()
+diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
+index ada298a..7e0e5a1 100644
+--- a/runsc/boot/restore.go
++++ b/runsc/boot/restore.go
+@@ -232,6 +232,7 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec, containerName st
+ type restorer struct {
+ 	// kuasarImages is borrowed for the single-container restore RPC.
+ 	kuasarImages []*fd.FD
++	kuasarSeen   map[kuasarIdentity]int
+ 	kuasarDisks  sentryapi.KuasarDisks
+ 
+ 	mu sync.Mutex
+@@ -570,7 +571,10 @@ func (r *restorer) restore(l *Loader) error {
+ 	if len(r.kuasarImages) != 0 {
+ 		name := l.root.containerName
+ 		keys := make([]checkpoint.ResourceID, 0, len(r.kuasarImages))
+-		for _, m := range kuasarMounts(r.kuasarDisks) {
++		for i, m := range kuasarMounts(r.kuasarDisks) {
++			if m.slot && r.kuasarDisks.Data[i-1].Binding == "" {
++				continue
++			}
+ 			keys = append(keys, checkpoint.ResourceID{ContainerName: name, Path: m.destination})
+ 			if m.overlay {
+ 				keys = append(keys, ext4UpperResourceID(name, m.destination))
+@@ -624,6 +628,11 @@ func (r *restorer) restore(l *Loader) error {
+ 	if err := l.k.LoadFrom(ctx, r.stateFile, r.asyncMFLoader, nil, l, clocks, &vfs.CompleteRestoreOptions{}, r.timer.Fork("kernel load")); err != nil {
+ 		return fmt.Errorf("failed to load kernel: %w", err)
+ 	}
++	if len(r.kuasarImages) != 0 {
++		if err := l.setupKuasarSlots(ctx, nil, vfs.VirtualDentry{}, r.kuasarDisks, r.kuasarSeen, nil, restoreMnts.fdmap); err != nil {
++			return err
++		}
++	}
+ 	// Stop the restore if a hash does not cover all of the statefile data.
+ 	if err := r.stateFile.Verify(); err != nil {
+ 		return fmt.Errorf("statefile integrity check failed: %w", err)
+diff --git a/runsc/boot/sentryapi/controller.go b/runsc/boot/sentryapi/controller.go
+index 3ab1cbc..26fc6ad 100644
+--- a/runsc/boot/sentryapi/controller.go
++++ b/runsc/boot/sentryapi/controller.go
+@@ -307,6 +307,7 @@ const ContMgrMount = "containerManager.Mount"
+ type MountArgs struct {
+ 	KuasarDisks KuasarDisks
+ 	KuasarFresh uint
++	KuasarSlot  KuasarBinding
+ 	// ContainerID is the container in which we will mount the filesystem.
+ 	ContainerID string
+ 
+diff --git a/runsc/boot/sentryapi/kuasar_disks.go b/runsc/boot/sentryapi/kuasar_disks.go
+index 1f89f67..fa6bd6f 100644
+--- a/runsc/boot/sentryapi/kuasar_disks.go
++++ b/runsc/boot/sentryapi/kuasar_disks.go
+@@ -14,8 +14,12 @@ import (
+ // identity. It cannot specify a path in either the host or the Sentry.
+ // An overlay contributes a read-only EROFS FD before its writable ext4 FD.
+ type KuasarDisk struct {
+-	Name    string
+-	Overlay bool
++	Name     string
++	Overlay  bool
++	Slot     bool
++	Capacity int64
++	Binding  string
++	Size     int64
+ }
+ 
+ // KuasarDisks starts with an explicit root role. The default retains the
+@@ -49,6 +53,22 @@ func (ds KuasarDisks) Validate(n int, fresh uint) error {
+ 			return fmt.Errorf("invalid or duplicate Kuasar disk identity at %d", i)
+ 		}
+ 		seen[d.Name] = true
++		if d.Slot {
++			if d.Overlay || d.Capacity < 0 || d.Capacity > 1<<40 || d.Capacity%4096 != 0 || fresh&(2<<i) != 0 {
++				return fmt.Errorf("invalid Kuasar slot %d", i)
++			}
++			if d.Binding == "" && d.Size == 0 {
++				continue
++			}
++			if err := (KuasarBinding{i, d.Name, d.Binding, d.Size}).Validate(); err != nil {
++				return err
++			}
++			if d.Capacity != 0 && d.Size != d.Capacity {
++				return fmt.Errorf("slot capacity mismatch at %d", i)
++			}
++		} else if d.Capacity != 0 || d.Binding != "" || d.Size != 0 {
++			return fmt.Errorf("unexpected slot metadata at %d", i)
++		}
+ 		want++
+ 		if d.Overlay {
+ 			want++
+@@ -63,7 +83,7 @@ func (ds KuasarDisks) Validate(n int, fresh uint) error {
+ }
+ 
+ // ParseKuasarDisks decodes <hex-name>:[<lower-fd>:]<writable-fd> entries.
+-// Only the shape, names and ordered SCM_RIGHTS payload cross the RPC.
++// Slots use <hex-name>:s:<capacity>[:<hex-binding>:<size>:<fd>].
+ func ParseKuasarDisks(arg string) (KuasarDisks, []int, error) {
+ 	if arg == "" {
+ 		return KuasarDisks{}, nil, nil
+@@ -75,12 +95,28 @@ func ParseKuasarDisks(arg string) (KuasarDisks, []int, error) {
+ 	var ds KuasarDisks
+ 	var fds []int
+ 	for i, v := range entries {
+-		p := strings.SplitN(v, ":", 4)
+-		if len(p) != 2 && len(p) != 3 {
++		p := strings.SplitN(v, ":", 7)
++		d := KuasarDisk{Name: p[0]}
++		var descriptors []string
++		switch {
++		case len(p) >= 2 && p[1] == "s":
++			if len(p) != 3 && len(p) != 6 {
++				return KuasarDisks{}, nil, fmt.Errorf("invalid Kuasar slot %d", i)
++			}
++			d.Slot = true
++			d.Capacity = slotNumber(p[2])
++			if len(p) == 6 {
++				d.Binding, d.Size = p[3], slotNumber(p[4])
++				descriptors = p[5:]
++			}
++		case len(p) == 2 || len(p) == 3:
++			d.Overlay = len(p) == 3
++			descriptors = p[1:]
++		default:
+ 			return KuasarDisks{}, nil, fmt.Errorf("invalid Kuasar disk %d", i)
+ 		}
+-		ds.Data = append(ds.Data, KuasarDisk{Name: p[0], Overlay: len(p) == 3})
+-		for _, s := range p[1:] {
++		ds.Data = append(ds.Data, d)
++		for _, s := range descriptors {
+ 			n, err := strconv.Atoi(s)
+ 			if err != nil || n < 3 || strconv.Itoa(n) != s {
+ 				return KuasarDisks{}, nil, fmt.Errorf("invalid Kuasar disk %d descriptor", i)
+@@ -93,3 +129,46 @@ func ParseKuasarDisks(arg string) (KuasarDisks, []int, error) {
+ 	}
+ 	return ds, fds, nil
+ }
++
++// KuasarBinding describes a single, write-once transition. The descriptor
++// itself travels in the private SCM_RIGHTS payload.
++type KuasarBinding struct {
++	Index   int
++	Name    string
++	Binding string
++	Size    int64
++}
++
++func (b KuasarBinding) Validate() error {
++	if b.Index < 0 || b.Index >= maxKuasarDisks || b.Size <= 0 || b.Size > 1<<40 || b.Size%4096 != 0 || len(b.Binding) > 256 {
++		return fmt.Errorf("invalid slot index, size or binding length")
++	}
++	for _, s := range []string{b.Name, b.Binding} {
++		if v, err := hex.DecodeString(s); err != nil || s == "" || hex.EncodeToString(v) != s {
++			return fmt.Errorf("invalid slot or binding identity")
++		}
++	}
++	return nil
++}
++
++func slotNumber(s string) int64 {
++	n, err := strconv.ParseInt(s, 10, 64)
++	if err != nil || n < 0 || strconv.FormatInt(n, 10) != s {
++		return -1
++	}
++	return n
++}
++
++// ParseKuasarBinding decodes index:hex-name:hex-binding:size:fd.
++func ParseKuasarBinding(arg string) (KuasarBinding, int, error) {
++	p := strings.SplitN(arg, ":", 6)
++	if len(p) != 5 {
++		return KuasarBinding{}, -1, fmt.Errorf("invalid slot binding")
++	}
++	b := KuasarBinding{int(slotNumber(p[0])), p[1], p[2], slotNumber(p[3])}
++	fd := slotNumber(p[4])
++	if fd < 3 || fd > 1<<31-1 {
++		return KuasarBinding{}, -1, fmt.Errorf("invalid slot descriptor")
++	}
++	return b, int(fd), b.Validate()
++}
+diff --git a/runsc/cmd/kuasar_mount.go b/runsc/cmd/kuasar_mount.go
+index ca108aa..a2a47a0 100644
+--- a/runsc/cmd/kuasar_mount.go
++++ b/runsc/cmd/kuasar_mount.go
+@@ -23,17 +23,19 @@ type KuasarMount struct {
+ 	lower, upper int
+ 	rootExt4     bool
+ 	disks        string
++	slot         string
+ 	fresh        uint
+ }
+ 
+ func (*KuasarMount) Name() string     { return "kuasar-mount" }
+ func (*KuasarMount) Synopsis() string { return "attach a Kuasar root inside the Sentry" }
+ func (*KuasarMount) Usage() string {
+-	return "kuasar-mount (--lower-fd=N | --kuasar-root-ext4) --upper-fd=M [--kuasar-disks=LIST] [--kuasar-fresh=MASK] <container id>\n"
++	return "kuasar-mount (--lower-fd=N | --kuasar-root-ext4) --upper-fd=M [--kuasar-disks=LIST] [--kuasar-fresh=MASK] <container id>\nkuasar-mount --kuasar-slot=BINDING <container id>\n"
+ }
+ func (m *KuasarMount) SetFlags(f *flag.FlagSet) {
+ 	f.BoolVar(&m.rootExt4, "kuasar-root-ext4", false, "use only a writable ext4 FD for the root")
+ 	f.StringVar(&m.disks, "kuasar-disks", "", "ordered Kuasar data disk descriptors")
++	f.StringVar(&m.slot, "kuasar-slot", "", "bind a declared Kuasar data slot")
+ 	f.UintVar(&m.fresh, "kuasar-fresh", 0, "fresh overlay initialization mask")
+ 	f.IntVar(&m.lower, "lower-fd", -1, "authorized read-only EROFS image FD")
+ 	f.IntVar(&m.upper, "upper-fd", -1, "authorized writable ext4 image FD")
+@@ -88,6 +90,29 @@ func kuasarFiles(lower, upper, tap int, disks string, fresh uint, rootExt4 bool)
+ }
+ 
+ func (m *KuasarMount) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
++	if m.slot != "" {
++		if m.lower != -1 || m.upper != -1 || m.rootExt4 || m.disks != "" || m.fresh != 0 {
++			return util.Errorf("slot bind cannot include boot media")
++		}
++		b, n, err := sentryapi.ParseKuasarBinding(m.slot)
++		if err != nil {
++			return util.Errorf("Kuasar slot: %v", err)
++		}
++		if _, err := unix.FcntlInt(uintptr(n), unix.F_GETFD, 0); err != nil {
++			return util.Errorf("slot descriptor: %v", err)
++		}
++		unix.CloseOnExec(n)
++		image := os.NewFile(uintptr(n), "kuasar-slot")
++		defer image.Close()
++		c, err := kuasarContainer(args[0].(*config.Config), f)
++		if err != nil {
++			return util.Errorf("loading Kuasar container: %v", err)
++		}
++		if err := c.Sandbox.BindKuasarSlot(c.ID, image, b); err != nil {
++			return util.Errorf("binding Kuasar slot: %v", err)
++		}
++		return subcommands.ExitSuccess
++	}
+ 	files, disks, err := kuasarFiles(m.lower, m.upper, -1, m.disks, m.fresh, m.rootExt4)
+ 	if err != nil {
+ 		return util.Errorf("Kuasar mount: %v", err)
+diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index 021110b..6d34d4d 100644
+--- a/runsc/sandbox/sandbox.go
++++ b/runsc/sandbox/sandbox.go
+@@ -3616,6 +3616,13 @@ func (s *Sandbox) ConfigureKuasarNetwork(cid, setting string) error {
+ 	return s.call(sentryapi.ContMgrKuasarNetwork, &req, nil)
+ }
+ 
++// BindKuasarSlot delivers the backing to a previously declared slot.
++func (s *Sandbox) BindKuasarSlot(cid string, image *os.File, b sentryapi.KuasarBinding) error {
++	args := sentryapi.MountArgs{ContainerID: cid, Destination: "/sysdisks", FsType: "kuasar-slot", KuasarSlot: b,
++		FilePayload: urpc.FilePayload{Files: []*os.File{image}}}
++	return s.call(sentryapi.ContMgrMount, &args, nil)
++}
++
+ // MountKuasarRoot sends capabilities only. The Sentry owns the VFS path,
+ // image interpretation, overlay construction and lifetime of the mount.
+ func (s *Sandbox) MountKuasarRoot(cid string, files []*os.File, disks sentryapi.KuasarDisks, fresh uint) error {
