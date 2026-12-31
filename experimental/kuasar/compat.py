@@ -1,14 +1,26 @@
+"""Port the generated tree's config API to the ext4 overlay."""
+
 from pathlib import Path
-for p,key in [('runsc/config/config.go','GCTrace'), ('runsc/config/flags.go','gctrace')]:
-    f=Path(p)
-    s=f.read_text()
-    native=(Path('../source')/p).read_text().splitlines(keepends=True)
-    for i,line in reversed(list(enumerate(native))):
-        if ('// GCTrace sets' in line or 'if c.GCTrace <' in line or 'Int("gctrace"' in line):
-            k=3 if 'Int(' not in line else 1
-            marker=''.join(native[i+k:i+k+3])
-            assert s.count(marker)==1,(i,marker)
-            s=s.replace(marker, ''.join(native[i:i+k])+marker)
-    f.write_text(s)
-f=Path('runsc/container/container.go')
-f.write_text(f.read_text().replace('if err := donations.DonateDebugLogFile(', 'if _, err := donations.DonateDebugLogFile('))
+
+for path, expected in [('runsc/config/config.go', 2), ('runsc/config/flags.go', 1)]:
+    target = Path(path)
+    text = target.read_text()
+    native = (Path('../source') / path).read_text().splitlines(keepends=True)
+    points = [i for i, line in enumerate(native)
+              if any(key in line for key in ('// GCTrace sets', 'if c.GCTrace <', 'Int("gctrace"'))]
+    if len(points) != expected or 'GCTrace' in text or 'Int("gctrace"' in text:
+        raise SystemExit(f'{path}: review GCTrace compatibility overlay')
+    for i in reversed(points):
+        size = 1 if 'Int(' in native[i] else 3
+        marker = ''.join(native[i+size:i+size+3])
+        if text.count(marker) != 1:
+            raise SystemExit(f'{path}: ambiguous GCTrace insertion point')
+        text = text.replace(marker, ''.join(native[i:i+size]) + marker)
+    target.write_text(text)
+
+target = Path('runsc/container/container.go')
+text = target.read_text()
+old = 'if err := donations.DonateDebugLogFile('
+if text.count(old) != 1:
+    raise SystemExit('review DonateDebugLogFile compatibility overlay')
+target.write_text(text.replace(old, 'if _, err := donations.DonateDebugLogFile('))
