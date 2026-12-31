@@ -6,7 +6,14 @@ independently of upstream. The original lab remains available separately.
 The executor only implements the Sentry half of the protocol. A matching
 Sandboxer and Runtime Bundle are required.
 
-## Build and install
+## Go module and Sentry delivery
+
+Use the [module release procedure](module/README.md) for the integrated
+executor. Sandboxer links the private launcher and guest-runtime packages
+the host Sentry files. Both use the same version of the generated Go module.
+The commands below describe the standalone lab and its disk protocol.
+
+## Standalone lab build
 
 Run `bash experimental/kuasar/build.sh executor` from the repository root.
 The build uses Go 1.27.4, GCC, Git, curl, Python 3, GNU coreutils, GNU tar and
